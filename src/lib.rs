@@ -1,3 +1,4 @@
+pub mod chunk_cache;
 pub mod model;
 pub mod project_store;
 pub mod subtitle_index;
