@@ -1,0 +1,397 @@
+use crate::model::{AppSettings, TorrentEntry, TorrentState};
+use serde::{Serialize, de::DeserializeOwned};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("could not determine application data directory")]
+    MissingProjectDirs,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectStore {
+    root: PathBuf,
+}
+
+impl ProjectStore {
+    pub fn new() -> Result<Self, StoreError> {
+        let dirs = directories::ProjectDirs::from("com", "torrnreel", "TorrNReel")
+            .ok_or(StoreError::MissingProjectDirs)?;
+        Self::with_root(dirs.data_local_dir().to_path_buf())
+    }
+
+    pub fn with_root(root: PathBuf) -> Result<Self, StoreError> {
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn settings(&self) -> Result<AppSettings, StoreError> {
+        read_json_or_default(&self.settings_path())
+    }
+
+    pub fn update_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        write_json_atomic(&self.settings_path(), settings)
+    }
+
+    pub fn torrents_root(&self) -> PathBuf {
+        self.settings()
+            .ok()
+            .and_then(|s| s.cache_dir_override)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("torrents"))
+            .unwrap_or_else(|| self.root.join("torrents"))
+    }
+
+    pub fn torrent_dir(&self, info_hash: &str) -> PathBuf {
+        self.torrents_root().join(normalize_hash(info_hash))
+    }
+
+    pub fn torrent_data_dir(&self, info_hash: &str) -> PathBuf {
+        self.torrent_dir(info_hash).join("data")
+    }
+
+    pub fn segments_dir(&self, info_hash: &str) -> PathBuf {
+        self.torrent_dir(info_hash).join("segments")
+    }
+
+    pub fn clips_dir(&self) -> PathBuf {
+        self.settings()
+            .ok()
+            .and_then(|s| s.export_dir_override)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| self.root.join("clips"))
+    }
+
+    pub fn load_library(&self) -> Result<Vec<TorrentEntry>, StoreError> {
+        read_json_or_default(&self.library_path())
+    }
+
+    pub fn upsert_torrent_entry(&self, mut entry: TorrentEntry) -> Result<(), StoreError> {
+        entry.info_hash = normalize_hash(&entry.info_hash);
+        let mut entries = self.load_library()?;
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.info_hash.eq_ignore_ascii_case(&entry.info_hash))
+        {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+        write_json_atomic(&self.library_path(), &entries)
+    }
+
+    pub fn find_torrent_by_hash(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentEntry>, StoreError> {
+        let normalized = normalize_hash(info_hash);
+        let entries = self.load_library()?;
+        Ok(entries
+            .into_iter()
+            .find(|e| e.info_hash.eq_ignore_ascii_case(&normalized)))
+    }
+
+    pub fn remove_torrent(&self, info_hash: &str, delete_cache: bool) -> Result<(), StoreError> {
+        let normalized = normalize_hash(info_hash);
+        let mut entries = self.load_library()?;
+        entries.retain(|e| !e.info_hash.eq_ignore_ascii_case(&normalized));
+        write_json_atomic(&self.library_path(), &entries)?;
+
+        if delete_cache {
+            let dir = self.torrent_dir(&normalized);
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn copy_torrent_file(&self, info_hash: &str, src: &Path) -> Result<PathBuf, StoreError> {
+        let dir = self.torrent_dir(info_hash);
+        fs::create_dir_all(&dir)?;
+        let dst = dir.join("source.torrent");
+        fs::copy(src, &dst)?;
+        Ok(dst)
+    }
+
+    pub fn load_torrent_state(&self, info_hash: &str) -> Result<TorrentState, StoreError> {
+        let normalized = normalize_hash(info_hash);
+        let path = self.torrent_state_path(&normalized);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(TorrentState {
+                info_hash: normalized,
+                videos: Vec::new(),
+            }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn save_torrent_state(&self, state: &TorrentState) -> Result<(), StoreError> {
+        let mut normalized = state.clone();
+        normalized.info_hash = normalize_hash(&state.info_hash);
+        let path = self.torrent_state_path(&normalized.info_hash);
+        write_json_atomic(&path, &normalized)
+    }
+
+    pub fn cleanup_orphaned_tmp_segments(&self, info_hash: &str) -> Result<usize, StoreError> {
+        let seg_dir = self.segments_dir(info_hash);
+        let entries = match fs::read_dir(&seg_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.ends_with(".tmp.mkv") {
+                        fs::remove_file(entry.path())?;
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn compute_torrent_cache_bytes(&self, info_hash: &str) -> u64 {
+        dir_size_bytes(&self.torrent_dir(info_hash))
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    fn library_path(&self) -> PathBuf {
+        self.root.join("library.json")
+    }
+
+    fn torrent_state_path(&self, info_hash: &str) -> PathBuf {
+        self.torrent_dir(info_hash).join("state.json")
+    }
+}
+
+fn normalize_hash(info_hash: &str) -> String {
+    info_hash.trim().to_ascii_lowercase()
+}
+
+fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    let json = serde_json::to_vec_pretty(val)?;
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{TorrentSource, VideoFileState};
+    use chrono::Utc;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    #[test]
+    fn deduplicates_torrent_by_info_hash_and_persists_atomically() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+
+        let entry1 = TorrentEntry {
+            info_hash: "abc123".into(),
+            name: "First Name".into(),
+            source: TorrentSource::Magnet {
+                uri: "magnet:?xt=urn:btih:abc123".into(),
+            },
+            added_at: now,
+            last_opened_at: now,
+            video_count: 1,
+            clip_count: 0,
+        };
+        store.upsert_torrent_entry(entry1).unwrap();
+
+        let entry2 = TorrentEntry {
+            info_hash: "ABC123".into(),
+            name: "Updated Name".into(),
+            source: TorrentSource::Magnet {
+                uri: "magnet:?xt=urn:btih:abc123".into(),
+            },
+            added_at: now,
+            last_opened_at: now,
+            video_count: 2,
+            clip_count: 1,
+        };
+        store.upsert_torrent_entry(entry2).unwrap();
+
+        let lib = store.load_library().unwrap();
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib[0].info_hash, "abc123");
+        assert_eq!(lib[0].video_count, 2);
+        assert!(store.find_torrent_by_hash("ABC123").unwrap().is_some());
+    }
+
+    #[test]
+    fn copies_source_torrent_and_cleans_orphaned_tmp_segments() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+
+        let src_torrent = dir.path().join("movie.torrent");
+        std::fs::write(&src_torrent, b"d4:infod4:name5:movieee").unwrap();
+        let copied = store.copy_torrent_file("deadbeef", &src_torrent).unwrap();
+        assert!(copied.exists());
+        assert_eq!(std::fs::read(&copied).unwrap(), b"d4:infod4:name5:movieee");
+
+        let seg_dir = store.segments_dir("deadbeef");
+        std::fs::create_dir_all(&seg_dir).unwrap();
+        let tmp_seg = seg_dir.join("file_0_100_200.tmp.mkv");
+        let ready_seg = seg_dir.join("file_0_0_100.mkv");
+        std::fs::write(&tmp_seg, b"partial").unwrap();
+        std::fs::write(&ready_seg, b"complete").unwrap();
+
+        let removed = store.cleanup_orphaned_tmp_segments("deadbeef").unwrap();
+        assert_eq!(removed, 1);
+        assert!(!tmp_seg.exists());
+        assert!(ready_seg.exists());
+    }
+
+    #[test]
+    fn saves_and_loads_torrent_state_and_removes_cache() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+        let state = TorrentState {
+            info_hash: "feedface".into(),
+            videos: vec![VideoFileState {
+                file_id: 0,
+                relative_path: PathBuf::from("movie.mkv"),
+                size_bytes: 1024,
+                probe: None,
+                selected_subtitle_file_id: Some(1),
+                is_fully_downloaded: false,
+                segments: vec![],
+                clips: vec![],
+            }],
+        };
+        store.save_torrent_state(&state).unwrap();
+        let loaded = store.load_torrent_state("feedface").unwrap();
+        assert_eq!(loaded, state);
+
+        let bytes = store.compute_torrent_cache_bytes("feedface");
+        assert!(bytes > 0);
+        store.remove_torrent("feedface", true).unwrap();
+        assert!(!store.torrent_dir("feedface").exists());
+    }
+
+    #[test]
+    fn persists_settings_and_respects_directory_overrides() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+
+        assert_eq!(store.settings().unwrap(), AppSettings::default());
+        assert_eq!(store.clips_dir(), dir.path().join("clips"));
+        assert_eq!(store.torrents_root(), dir.path().join("torrents"));
+
+        let custom_cache = dir.path().join("custom_cache");
+        let custom_exports = dir.path().join("custom_exports");
+        let updated = AppSettings {
+            cache_dir_override: Some(custom_cache.clone()),
+            export_dir_override: Some(custom_exports.clone()),
+            initial_chunk_before_ms: 10_000,
+            initial_chunk_after_ms: 45_000,
+            expand_delta_ms: 20_000,
+        };
+        store.update_settings(&updated).unwrap();
+
+        assert_eq!(store.settings().unwrap(), updated);
+        assert_eq!(store.clips_dir(), custom_exports);
+        assert_eq!(store.torrents_root(), custom_cache.join("torrents"));
+        assert_eq!(
+            store.torrent_data_dir("ABCD"),
+            custom_cache.join("torrents").join("abcd").join("data")
+        );
+    }
+
+    #[test]
+    fn remove_torrent_can_preserve_cache_and_missing_state_returns_default() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+
+        let state = store.load_torrent_state("CAFEBABE").unwrap();
+        assert_eq!(state.info_hash, "cafebabe");
+        assert!(state.videos.is_empty());
+        assert_eq!(store.cleanup_orphaned_tmp_segments("cafebabe").unwrap(), 0);
+
+        store
+            .upsert_torrent_entry(TorrentEntry {
+                info_hash: "CAFEBABE".into(),
+                name: "Test".into(),
+                source: TorrentSource::Magnet {
+                    uri: "magnet:?xt=urn:btih:cafebabe".into(),
+                },
+                added_at: now,
+                last_opened_at: now,
+                video_count: 0,
+                clip_count: 0,
+            })
+            .unwrap();
+        store.save_torrent_state(&state).unwrap();
+
+        store.remove_torrent("cafebabe", false).unwrap();
+        assert!(store.find_torrent_by_hash("cafebabe").unwrap().is_none());
+        assert!(store.torrent_dir("cafebabe").exists());
+    }
+}

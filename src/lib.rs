@@ -1,3 +1,6 @@
+pub mod model;
+pub mod project_store;
+
 pub fn init_media() -> Result<(), ffmpeg_the_third::Error> {
     ffmpeg_the_third::init()
 }
