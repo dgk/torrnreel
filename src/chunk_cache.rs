@@ -5,8 +5,8 @@ use ffmpeg_the_third::rescale::Rescale;
 use std::collections::HashSet;
 use std::ffi::{CString, c_int, c_void};
 use std::io::ErrorKind;
+use std::mem::ManuallyDrop;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -40,6 +40,11 @@ pub struct ReconcileOutcome {
 /// Builds the canonical segment file name for `file_id` and `[start_ms, end_ms)`.
 pub fn segment_file_name(file_id: usize, start_ms: u64, end_ms: u64) -> String {
     format!("file_{file_id}_{start_ms}_{end_ms}.mkv")
+}
+
+fn unique_segment_file_name(file_id: usize, start_ms: u64, end_ms: u64) -> String {
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    format!("file_{file_id}_{start_ms}_{end_ms}_{short_id}.mkv")
 }
 
 /// Merges overlapping or directly touching `[start_ms, end_ms]` ranges into sorted disjoint intervals.
@@ -228,17 +233,43 @@ fn extract_duration_ms(
         .unwrap_or(0)
 }
 
+struct CancelTokenGuard(*mut CancellationToken);
+
+impl Drop for CancelTokenGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated with `Box::into_raw` and is reclaimed once here.
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+        }
+    }
+}
+
 struct CancelInput {
-    // Field order matters: `ictx` must drop first so AVFormatContext closes before `_cancel_pin` frees.
-    ictx: ffmpeg::format::context::Input,
-    _cancel_pin: Pin<Box<CancellationToken>>,
+    ictx: ManuallyDrop<ffmpeg::format::context::Input>,
+    cancel_ptr: *mut CancellationToken,
+}
+
+impl Drop for CancelInput {
+    fn drop(&mut self) {
+        // SAFETY: Drop `ictx` first so AVFormatContext stops invoking `cancel_interrupt_cb`
+        // before reclaiming `cancel_ptr`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.ictx);
+            if !self.cancel_ptr.is_null() {
+                drop(Box::from_raw(self.cancel_ptr));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn cancel_interrupt_cb(opaque: *mut c_void) -> c_int {
     if opaque.is_null() {
         return 0;
     }
-    // SAFETY: `opaque` points to `_cancel_pin` inside `CancelInput`, which strictly outlives `ictx`.
+    // SAFETY: `opaque` points to `cancel_ptr` owned by `CancelInput` (or `CancelTokenGuard`
+    // during open), which strictly outlives `ictx`.
     let cancelled = std::panic::catch_unwind(|| unsafe {
         let token = &*(opaque as *const CancellationToken);
         token.is_cancelled()
@@ -252,10 +283,10 @@ fn open_input_with_cancel(input: &str, cancel: &CancellationToken) -> Result<Can
         return Err(ChunkCacheError::Cancelled.into());
     }
 
-    let cancel_pin = Box::pin(cancel.clone());
-    let opaque: *const CancellationToken = &*cancel_pin;
     let c_input =
         CString::new(input).with_context(|| format!("media input contains NUL byte: {input}"))?;
+    let cancel_ptr = Box::into_raw(Box::new(cancel.clone()));
+    let guard = CancelTokenGuard(cancel_ptr);
 
     unsafe {
         let mut ps = ffmpeg::ffi::avformat_alloc_context();
@@ -264,7 +295,7 @@ fn open_input_with_cancel(input: &str, cancel: &CancellationToken) -> Result<Can
         }
         (*ps).interrupt_callback = ffmpeg::ffi::AVIOInterruptCB {
             callback: Some(cancel_interrupt_cb),
-            opaque: opaque as *mut c_void,
+            opaque: cancel_ptr as *mut c_void,
         };
 
         let open_ret = ffmpeg::ffi::avformat_open_input(
@@ -292,9 +323,11 @@ fn open_input_with_cancel(input: &str, cancel: &CancellationToken) -> Result<Can
         }
 
         let ictx = ffmpeg::format::context::Input::wrap(ps);
+        let ptr = guard.0;
+        std::mem::forget(guard);
         Ok(CancelInput {
-            ictx,
-            _cancel_pin: cancel_pin,
+            ictx: ManuallyDrop::new(ictx),
+            cancel_ptr: ptr,
         })
     }
 }
@@ -363,6 +396,7 @@ fn make_temp_mkv_path(out_path: &Path) -> PathBuf {
 struct PacketTiming {
     pts_us: i64,
     pts_ms: u64,
+    dts_us: Option<i64>,
     dts_ms: Option<u64>,
     dur_ms: u64,
 }
@@ -376,9 +410,10 @@ fn inspect_packet_timing(
     let raw_ts = pkt.pts().or_else(|| pkt.dts())?;
     let pts_us = raw_ts.rescale(in_tb, ffmpeg::rescale::TIME_BASE);
     let pts_ms = (pts_us / 1_000).max(0) as u64;
-    let dts_ms = pkt
+    let dts_us = pkt
         .dts()
-        .map(|d| (d.rescale(in_tb, ffmpeg::rescale::TIME_BASE) / 1_000).max(0) as u64);
+        .map(|d| d.rescale(in_tb, ffmpeg::rescale::TIME_BASE));
+    let dts_ms = dts_us.map(|u| (u / 1_000).max(0) as u64);
     let dur_ms = if pkt.duration() > 0 {
         pkt.duration()
             .rescale(in_tb, ffmpeg::Rational(1, 1000))
@@ -391,6 +426,7 @@ fn inspect_packet_timing(
     Some(PacketTiming {
         pts_us,
         pts_ms,
+        dts_us,
         dts_ms,
         dur_ms,
     })
@@ -473,7 +509,10 @@ fn flush_pending_audio(
         let Some(timing) = inspect_packet_timing(&a_pkt, a_in_tb, false, 0) else {
             continue;
         };
-        if timing.pts_us < anchor_us || timing.pts_ms >= end_ms {
+        if timing.pts_us < anchor_us
+            || timing.dts_us.is_some_and(|d| d < anchor_us)
+            || timing.pts_ms >= end_ms
+        {
             continue;
         }
         write_rebased_packet(
@@ -506,7 +545,7 @@ fn fetch_range_into_tmp(
         .with_context(|| format!("failed to create matroska output: {}", tmp_path.display()))?;
     let setup = setup_remux_streams(ictx, &mut octx, input)?;
 
-    seek_backward_to_ms(ictx, start_ms)?;
+    seek_backward_to_ms(ictx, start_ms, cancel)?;
 
     let video_out_idx = 0usize;
     let mut anchor_us: Option<i64> = None;
@@ -526,10 +565,12 @@ fn fetch_range_into_tmp(
 
         let (_, mut pkt) = match packet_item {
             Ok(pair) => pair,
-            Err(ffmpeg::Error::Exit) if cancel.is_cancelled() => {
-                return Err(ChunkCacheError::Cancelled.into());
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err(ChunkCacheError::Cancelled.into());
+                }
+                return Err(err.into());
             }
-            Err(err) => return Err(err.into()),
         };
 
         let in_idx = pkt.stream();
@@ -551,8 +592,11 @@ fn fetch_range_into_tmp(
                 if !pkt.is_key() {
                     continue;
                 }
-                let a_start_ms = timing.pts_ms;
-                anchor_us = Some(timing.pts_us);
+                // Anchor to min(dts, pts) so B-frame keyframes (`PTS > DTS`) keep `new_dts >= 0`
+                // and Matroska does not trigger `avoid_negative_ts` shifting away from `actual_start_ms`.
+                let anchor = timing.dts_us.map_or(timing.pts_us, |d| d.min(timing.pts_us));
+                let a_start_ms = (anchor.max(0) / 1_000) as u64;
+                anchor_us = Some(anchor);
                 actual_start_ms = Some(a_start_ms);
 
                 write_rebased_packet(
@@ -560,7 +604,7 @@ fn fetch_range_into_tmp(
                     out_idx,
                     in_tb,
                     out_tb,
-                    timing.pts_us,
+                    anchor,
                     &mut last_written_dts[out_idx],
                     &mut octx,
                 )?;
@@ -571,7 +615,7 @@ fn fetch_range_into_tmp(
                 flush_pending_audio(
                     &mut pending_audio,
                     &setup,
-                    timing.pts_us,
+                    anchor,
                     end_ms,
                     &mut last_written_dts,
                     &mut stream_written_end_ms,
@@ -586,7 +630,7 @@ fn fetch_range_into_tmp(
             continue;
         };
 
-        if timing.pts_us < anchor {
+        if timing.pts_us < anchor || timing.dts_us.is_some_and(|d| d < anchor) {
             continue;
         }
 
@@ -669,16 +713,33 @@ fn add_copied_stream(
     Ok(())
 }
 
-fn seek_backward_to_ms(ictx: &mut ffmpeg::format::context::Input, start_ms: u64) -> Result<()> {
+fn seek_backward_to_ms(
+    ictx: &mut ffmpeg::format::context::Input,
+    start_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(ChunkCacheError::Cancelled.into());
+    }
     let seek_us = (start_ms as i64).saturating_mul(1_000);
-    if ictx.seek(seek_us, ..=seek_us).is_ok() {
+    let first_err = match ictx.seek(seek_us, ..=seek_us) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if cancel.is_cancelled() {
+        return Err(ChunkCacheError::Cancelled.into());
+    }
+    if ictx.seek(seek_us, ..).is_ok() {
         return Ok(());
     }
-    if ictx.seek(seek_us, ..).is_ok() || start_ms == 0 {
+    if cancel.is_cancelled() {
+        return Err(ChunkCacheError::Cancelled.into());
+    }
+    if start_ms == 0 {
         return Ok(());
     }
-    ictx.seek(seek_us, ..=seek_us)
-        .with_context(|| format!("failed to seek media input to {start_ms}ms"))
+    Err(anyhow::Error::from(first_err)
+        .context(format!("failed to seek media input to {start_ms}ms")))
 }
 
 fn write_rebased_packet(
@@ -805,8 +866,14 @@ pub fn reconcile_and_rebuild_segments(
 
     let (actual_start, actual_end, final_path, final_file_name, final_absorbed) =
         if new_start_ms <= merged_start && new_end_ms >= merged_end {
-            let file_name = segment_file_name(video.file_id, new_start_ms, new_end_ms);
-            let target = segments_dir.join(&file_name);
+            let absorbed_paths = collect_absorbed_paths(&video.segments, &absorbed_indices, segments_dir)?;
+            let (target, file_name) = pick_non_colliding_target(
+                segments_dir,
+                video.file_id,
+                new_start_ms,
+                new_end_ms,
+                &absorbed_paths,
+            );
             move_file_replacing(new_segment_path, &target)?;
             on_progress(1.0);
             (
@@ -848,8 +915,41 @@ pub fn reconcile_and_rebuild_segments(
                 absorbed_indices
             };
 
-            let file_name = segment_file_name(video.file_id, act_s, act_e);
-            let target = segments_dir.join(&file_name);
+            // If re-fetching collapsed back to the exact bounds of a single existing segment
+            // (e.g. expanding past EOF), reuse that segment without touching a potentially open file.
+            if final_absorbed.len() == 1 {
+                let existing = &video.segments[final_absorbed[0]];
+                let existing_path = resolve_segment_path(segments_dir, &existing.file_name)?;
+                if existing.start_ms == act_s
+                    && existing.end_ms == act_e
+                    && existing_path.exists()
+                {
+                    let _ = std::fs::remove_file(&staging_path);
+                    let mut deleted_files = Vec::new();
+                    if new_segment_path != existing_path
+                        && remove_file_if_present(new_segment_path)?
+                    {
+                        deleted_files.push(new_segment_path.to_path_buf());
+                    }
+                    on_progress(1.0);
+                    return Ok(ReconcileOutcome {
+                        segment: existing.clone(),
+                        absorbed_segment_ids: Vec::new(),
+                        currently_open_was_absorbed: false,
+                        deleted_files,
+                        pending_deletes: Vec::new(),
+                    });
+                }
+            }
+
+            let absorbed_paths = collect_absorbed_paths(&video.segments, &final_absorbed, segments_dir)?;
+            let (target, file_name) = pick_non_colliding_target(
+                segments_dir,
+                video.file_id,
+                act_s,
+                act_e,
+                &absorbed_paths,
+            );
             if let Err(err) = move_file_replacing(&staging_path, &target) {
                 let _ = std::fs::remove_file(&staging_path);
                 return Err(err);
@@ -952,6 +1052,49 @@ fn find_merge_cluster(
     (indices, merged_start, merged_end)
 }
 
+fn collect_absorbed_paths(
+    segments: &[SegmentRecord],
+    absorbed_indices: &[usize],
+    segments_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    absorbed_indices
+        .iter()
+        .map(|&idx| resolve_segment_path(segments_dir, &segments[idx].file_name))
+        .collect()
+}
+
+fn pick_non_colliding_target(
+    segments_dir: &Path,
+    file_id: usize,
+    start_ms: u64,
+    end_ms: u64,
+    absorbed_paths: &[PathBuf],
+) -> (PathBuf, String) {
+    let default_name = segment_file_name(file_id, start_ms, end_ms);
+    let default_target = segments_dir.join(&default_name);
+    if absorbed_paths.iter().any(|p| p == &default_target) {
+        let unique_name = unique_segment_file_name(file_id, start_ms, end_ms);
+        (segments_dir.join(&unique_name), unique_name)
+    } else {
+        (default_target, default_name)
+    }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    false
+}
+
 fn move_file_replacing(src: &Path, dst: &Path) -> Result<()> {
     if src == dst {
         return Ok(());
@@ -963,11 +1106,25 @@ fn move_file_replacing(src: &Path, dst: &Path) -> Result<()> {
     }
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dst)?;
+        Err(err) if is_cross_device_error(&err) => {
+            let dst_stem = dst
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("segment");
+            let tmp_sibling = dst.with_file_name(format!("{dst_stem}.{}.tmp.mkv", Uuid::new_v4()));
+            let copy_res = (|| -> std::io::Result<()> {
+                std::fs::copy(src, &tmp_sibling)?;
+                std::fs::rename(&tmp_sibling, dst)?;
+                Ok(())
+            })();
+            if let Err(copy_err) = copy_res {
+                let _ = std::fs::remove_file(&tmp_sibling);
+                return Err(copy_err.into());
+            }
             let _ = std::fs::remove_file(src);
             Ok(())
         }
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -1145,5 +1302,39 @@ mod tests {
         assert!(video.segments.is_empty());
         assert!(!seg_file.exists());
         assert!(other_video_seg.exists());
+    }
+
+    #[test]
+    fn move_file_replacing_does_not_mask_missing_source_or_non_cross_device_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing_src = tmp.path().join("does_not_exist.mkv");
+        let dst = tmp.path().join("target.mkv");
+        std::fs::write(&dst, b"keep-existing-content").unwrap();
+
+        let err = move_file_replacing(&missing_src, &dst).unwrap_err();
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"keep-existing-content",
+            "existing destination must not be touched on rename error: {err:#}"
+        );
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let real_src = tmp.path().join("src.mkv");
+            std::fs::write(&real_src, b"new-content").unwrap();
+            // FILE_SHARE_READ (1) without FILE_SHARE_DELETE matches C stdio / FFmpeg file locks.
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&dst)
+                .unwrap();
+            let lock_err = move_file_replacing(&real_src, &dst).unwrap_err();
+            let io_err = lock_err.downcast_ref::<std::io::Error>().expect("io error");
+            assert_ne!(io_err.kind(), ErrorKind::CrossesDevices);
+            assert_eq!(std::fs::read(&dst).unwrap(), b"keep-existing-content");
+            assert!(real_src.exists());
+            drop(locked);
+        }
     }
 }

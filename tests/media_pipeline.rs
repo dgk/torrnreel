@@ -4,7 +4,7 @@ use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use torrnreel::chunk_cache::{
-    ChunkCacheError, fetch_range_to_mkv, is_range_covered, probe_video,
+    ChunkCacheError, fetch_range_to_mkv, is_range_covered, local_to_global_ms, probe_video,
     reconcile_and_rebuild_segments,
 };
 use torrnreel::model::VideoFileState;
@@ -16,19 +16,28 @@ const FPS: i32 = 25;
 const DURATION_SECS: i32 = 6;
 
 fn generate_synthetic_mkv(path: &Path) -> anyhow::Result<()> {
+    generate_synthetic_media_with(path, "matroska", "libopenh264", 0)
+}
+
+fn generate_synthetic_media_with(
+    path: &Path,
+    container_format: &str,
+    preferred_encoder: &str,
+    max_b_frames: usize,
+) -> anyhow::Result<()> {
     torrnreel::init_media()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut octx = ffmpeg::format::output_as(path, "matroska")?;
+    let mut octx = ffmpeg::format::output_as(path, container_format)?;
     let global_header = octx
         .format()
         .flags()
         .contains(ffmpeg::format::Flags::GLOBAL_HEADER);
 
-    // Stream 0: Video (libopenh264, 320x240 @ 25fps, GOP=25 so keyframes occur every 1s)
-    let v_codec = ffmpeg::encoder::find_by_name("libopenh264")
+    // Stream 0: Video (320x240 @ 25fps, GOP=25 so keyframes occur every 1s)
+    let v_codec = ffmpeg::encoder::find_by_name(preferred_encoder)
         .or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::MPEG4))
         .ok_or_else(|| anyhow::anyhow!("no LGPL video encoder available for test fixture"))?;
     let mut v_enc = ffmpeg::codec::Context::new_with_codec(v_codec)
@@ -41,7 +50,7 @@ fn generate_synthetic_mkv(path: &Path) -> anyhow::Result<()> {
     v_enc.set_frame_rate(Some(ffmpeg::Rational(FPS, 1)));
     v_enc.set_bit_rate(400_000);
     v_enc.set_gop(FPS as u32);
-    v_enc.set_max_b_frames(0);
+    v_enc.set_max_b_frames(max_b_frames);
     if global_header {
         v_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
     }
@@ -550,4 +559,247 @@ fn assert_segment_timestamps_rebased(path: &Path, expected_duration_ms: u64) {
         expected_duration_ms
     );
 }
+
+#[test]
+fn probe_and_chunk_bframe_keeps_local_zero_aligned() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    // Use MP4 container for the B-frame source so `ctts`/`stts` preserve distinct `PTS > DTS`
+    // across `ictx.seek`, exercising negative-DTS anchoring when remuxing into `.mkv`.
+    let src_path = tmp.path().join("bframes.mp4");
+    generate_synthetic_media_with(&src_path, "mp4", "mpeg4", 2).unwrap();
+    let src_str = src_path.to_string_lossy().into_owned();
+
+    // Seek to 2000ms just as `fetch_range_to_mkv` does and record the keyframe's PTS and DTS.
+    let mut seek_ctx = ffmpeg::format::input(&src_path).unwrap();
+    let src_tbs: Vec<ffmpeg::Rational> = seek_ctx.streams().map(|s| s.time_base()).collect();
+    seek_ctx.seek(2_000_000, ..=2_000_000).unwrap();
+    let mut target_kf_pts_ms = None;
+    let mut target_kf_dts_ms = None;
+    for item in seek_ctx.packets() {
+        let (_, pkt) = item.unwrap();
+        if pkt.stream() == 0 && pkt.is_key() {
+            let tb = src_tbs[0];
+            let p_ms = pkt.pts().unwrap().rescale(tb, ffmpeg::Rational(1, 1000)) as u64;
+            let d_ms = pkt.dts().unwrap().rescale(tb, ffmpeg::Rational(1, 1000)) as u64;
+            target_kf_pts_ms = Some(p_ms);
+            target_kf_dts_ms = Some(d_ms);
+            break;
+        }
+    }
+    let src_kf_pts = target_kf_pts_ms.expect("expected keyframe after seek");
+    let src_kf_dts = target_kf_dts_ms.expect("expected keyframe DTS after seek");
+    assert!(
+        src_kf_pts > src_kf_dts,
+        "expected keyframe PTS ({src_kf_pts}ms) > DTS ({src_kf_dts}ms) after seek in B-frame MP4"
+    );
+
+    let out_path = tmp.path().join("bframe_seg.mkv");
+    let cancel = CancellationToken::new();
+    let (actual_start_ms, actual_end_ms) =
+        fetch_range_to_mkv(&src_str, &out_path, 2_000, 4_000, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        actual_start_ms,
+        src_kf_dts,
+        "actual_start_ms should anchor to min(dts, pts) so Matroska does not shift"
+    );
+    assert!(actual_end_ms >= 4_000);
+
+    // Inspect rebased packet timestamps in the output segment:
+    // - No negative DTS/PTS
+    // - First video packet DTS == 0ms (zero Matroska avoid_negative_ts shift)
+    // - local_to_global_ms(actual_start_ms, first_video_pts_ms) == src_kf_pts
+    let mut seg_ctx = ffmpeg::format::input(&out_path).unwrap();
+    let seg_tbs: Vec<ffmpeg::Rational> = seg_ctx.streams().map(|s| s.time_base()).collect();
+    let mut first_v_pts: Option<i64> = None;
+    let mut first_v_dts: Option<i64> = None;
+    let mut first_a_pts: Option<i64> = None;
+    for item in seg_ctx.packets() {
+        let (_, pkt) = item.unwrap();
+        let idx = pkt.stream();
+        let tb = seg_tbs[idx];
+        let pts_ms = pkt.pts().map(|p| p.rescale(tb, ffmpeg::Rational(1, 1000)));
+        let dts_ms = pkt.dts().map(|d| d.rescale(tb, ffmpeg::Rational(1, 1000)));
+        if let Some(p) = pts_ms {
+            assert!(p >= 0, "negative PTS {p}ms on stream {idx}");
+        }
+        if let Some(d) = dts_ms {
+            assert!(d >= 0, "negative DTS {d}ms on stream {idx}");
+        }
+        if idx == 0 && first_v_pts.is_none() {
+            first_v_pts = pts_ms;
+            first_v_dts = dts_ms;
+        } else if idx == 1 && first_a_pts.is_none() {
+            first_a_pts = pts_ms;
+        }
+    }
+
+    assert_eq!(first_v_dts, Some(0), "first video DTS should be 0ms");
+    let v_pts = first_v_pts.expect("video PTS present") as u64;
+    assert_eq!(
+        local_to_global_ms(actual_start_ms, v_pts),
+        src_kf_pts,
+        "rebased local video PTS must map back to exact original keyframe global PTS without shift"
+    );
+    let a_pts = first_a_pts.expect("audio PTS present");
+    assert!(
+        (0..=50).contains(&a_pts),
+        "first audio PTS {a_pts}ms should start near local 0ms without avoid_negative_ts offset"
+    );
+}
+
+#[test]
+fn probe_and_chunk_reconcile_avoids_locked_open_file_collision() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+    let src_str = src_path.to_string_lossy().into_owned();
+
+    let segments_dir = tmp.path().join("segments");
+    std::fs::create_dir_all(&segments_dir).unwrap();
+    let cancel = CancellationToken::new();
+
+    // Create two segments [3000, 4000] and [4000, 5000], with the open segment artificially
+    // stored at the canonical merged filename `file_0_3000_6000.mkv` (simulating path collision
+    // when an open file handle is still held by the player).
+    let s_a_path = segments_dir.join("file_0_3000_6000.mkv");
+    let (sa, ea) = fetch_range_to_mkv(&src_str, &s_a_path, 3_000, 4_000, &cancel, |_| {}).unwrap();
+    let s_b_path = segments_dir.join("file_0_4000_5000.mkv");
+    let (sb, eb) = fetch_range_to_mkv(&src_str, &s_b_path, 4_000, 5_000, &cancel, |_| {}).unwrap();
+
+    let mut video = VideoFileState {
+        file_id: 0,
+        relative_path: PathBuf::from("synthetic.mkv"),
+        size_bytes: 0,
+        probe: None,
+        selected_subtitle_file_id: None,
+        is_fully_downloaded: false,
+        segments: vec![
+            torrnreel::model::SegmentRecord {
+                id: "open-seg".into(),
+                start_ms: sa,
+                end_ms: ea,
+                file_name: "file_0_3000_6000.mkv".into(),
+            },
+            torrnreel::model::SegmentRecord {
+                id: "other-seg".into(),
+                start_ms: sb,
+                end_ms: eb,
+                file_name: "file_0_4000_5000.mkv".into(),
+            },
+        ],
+        clips: vec![],
+    };
+
+    // Keep open file handle (without FILE_SHARE_DELETE on Windows) to simulate player reading `open-seg`
+    #[cfg(windows)]
+    let open_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&s_a_path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let open_handle = std::fs::File::open(&s_a_path).unwrap();
+
+    // Expand right to [5000, 6000], triggering merge of [3000, 6000] whose canonical name
+    // `file_0_3000_6000.mkv` collides with the locked `open-seg` path.
+    let new_raw = segments_dir.join("raw_tail.mkv");
+    let (sn, en) = fetch_range_to_mkv(&src_str, &new_raw, 5_000, 6_000, &cancel, |_| {}).unwrap();
+    let outcome = reconcile_and_rebuild_segments(
+        &mut video,
+        &segments_dir,
+        &src_str,
+        sn,
+        en,
+        &new_raw,
+        Some("open-seg"),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(outcome.currently_open_was_absorbed);
+    assert_eq!(video.segments.len(), 1);
+    assert_ne!(outcome.segment.file_name, "file_0_3000_6000.mkv");
+    assert!(segments_dir.join(&outcome.segment.file_name).exists());
+    #[cfg(windows)]
+    assert!(
+        outcome.pending_deletes.contains(&s_a_path),
+        "locked open file should be queued in pending_deletes: {:?}",
+        outcome.pending_deletes
+    );
+    drop(open_handle);
+}
+
+#[test]
+fn probe_and_chunk_reconcile_eof_collapse_reuses_open_segment() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+    let src_str = src_path.to_string_lossy().into_owned();
+
+    let segments_dir = tmp.path().join("segments");
+    std::fs::create_dir_all(&segments_dir).unwrap();
+    let cancel = CancellationToken::new();
+
+    // Existing open segment covers [4000, 6000] (at EOF).
+    let open_path = segments_dir.join("file_0_4000_6000.mkv");
+    let (sa, ea) = fetch_range_to_mkv(&src_str, &open_path, 4_000, 6_000, &cancel, |_| {}).unwrap();
+    let mut video = VideoFileState {
+        file_id: 0,
+        relative_path: PathBuf::from("synthetic.mkv"),
+        size_bytes: 0,
+        probe: None,
+        selected_subtitle_file_id: None,
+        is_fully_downloaded: false,
+        segments: vec![torrnreel::model::SegmentRecord {
+            id: "eof-open".into(),
+            start_ms: sa,
+            end_ms: ea,
+            file_name: "file_0_4000_6000.mkv".into(),
+        }],
+        clips: vec![],
+    };
+
+    #[cfg(windows)]
+    let open_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&open_path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let open_handle = std::fs::File::open(&open_path).unwrap();
+
+    // Simulate caller requesting past EOF [5500, 10000] whose fetch clamps at 6000 (`(5000, 6000)`),
+    // and then reconcile re-fetching [4000, 10000] which collapses back to `[4000, 6000]`.
+    let raw_tail = segments_dir.join("raw_eof.mkv");
+    let (rs, _) = fetch_range_to_mkv(&src_str, &raw_tail, 5_500, 10_000, &cancel, |_| {}).unwrap();
+    let outcome = reconcile_and_rebuild_segments(
+        &mut video,
+        &segments_dir,
+        &src_str,
+        rs,
+        10_000,
+        &raw_tail,
+        Some("eof-open"),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(!outcome.currently_open_was_absorbed);
+    assert_eq!(outcome.segment.id, "eof-open");
+    assert_eq!(outcome.segment.file_name, "file_0_4000_6000.mkv");
+    assert!(outcome.pending_deletes.is_empty());
+    assert!(!raw_tail.exists());
+    assert_eq!(video.segments.len(), 1);
+    drop(open_handle);
+}
+
+
 
