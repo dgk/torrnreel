@@ -3,12 +3,18 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
+use uuid::Uuid;
+
+const INVALID_HASH_SENTINEL: &str = "__invalid_info_hash__";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("could not determine application data directory")]
     MissingProjectDirs,
+    #[error("invalid info hash: {0:?}")]
+    InvalidInfoHash(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -18,6 +24,7 @@ pub enum StoreError {
 #[derive(Debug, Clone)]
 pub struct ProjectStore {
     root: PathBuf,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl ProjectStore {
@@ -29,7 +36,10 @@ impl ProjectStore {
 
     pub fn with_root(root: PathBuf) -> Result<Self, StoreError> {
         fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            io_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -37,24 +47,25 @@ impl ProjectStore {
     }
 
     pub fn settings(&self) -> Result<AppSettings, StoreError> {
-        read_json_or_default(&self.settings_path())
+        let _guard = self.lock_io();
+        self.settings_unlocked()
     }
 
     pub fn update_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        let _guard = self.lock_io();
         write_json_atomic(&self.settings_path(), settings)
     }
 
     pub fn torrents_root(&self) -> PathBuf {
-        self.settings()
-            .ok()
-            .and_then(|s| s.cache_dir_override)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join("torrents"))
-            .unwrap_or_else(|| self.root.join("torrents"))
+        let _guard = self.lock_io();
+        self.torrents_root_unlocked()
     }
 
     pub fn torrent_dir(&self, info_hash: &str) -> PathBuf {
-        self.torrents_root().join(normalize_hash(info_hash))
+        let _guard = self.lock_io();
+        let dir_name = normalize_and_validate_hash(info_hash)
+            .unwrap_or_else(|_| INVALID_HASH_SENTINEL.to_string());
+        self.torrents_root_unlocked().join(dir_name)
     }
 
     pub fn torrent_data_dir(&self, info_hash: &str) -> PathBuf {
@@ -66,7 +77,8 @@ impl ProjectStore {
     }
 
     pub fn clips_dir(&self) -> PathBuf {
-        self.settings()
+        let _guard = self.lock_io();
+        self.settings_unlocked()
             .ok()
             .and_then(|s| s.export_dir_override)
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -74,12 +86,14 @@ impl ProjectStore {
     }
 
     pub fn load_library(&self) -> Result<Vec<TorrentEntry>, StoreError> {
-        read_json_or_default(&self.library_path())
+        let _guard = self.lock_io();
+        self.load_library_unlocked()
     }
 
     pub fn upsert_torrent_entry(&self, mut entry: TorrentEntry) -> Result<(), StoreError> {
-        entry.info_hash = normalize_hash(&entry.info_hash);
-        let mut entries = self.load_library()?;
+        entry.info_hash = normalize_and_validate_hash(&entry.info_hash)?;
+        let _guard = self.lock_io();
+        let mut entries = self.load_library_unlocked()?;
         if let Some(existing) = entries
             .iter_mut()
             .find(|e| e.info_hash.eq_ignore_ascii_case(&entry.info_hash))
@@ -95,21 +109,23 @@ impl ProjectStore {
         &self,
         info_hash: &str,
     ) -> Result<Option<TorrentEntry>, StoreError> {
-        let normalized = normalize_hash(info_hash);
-        let entries = self.load_library()?;
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let entries = self.load_library_unlocked()?;
         Ok(entries
             .into_iter()
             .find(|e| e.info_hash.eq_ignore_ascii_case(&normalized)))
     }
 
     pub fn remove_torrent(&self, info_hash: &str, delete_cache: bool) -> Result<(), StoreError> {
-        let normalized = normalize_hash(info_hash);
-        let mut entries = self.load_library()?;
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let mut entries = self.load_library_unlocked()?;
         entries.retain(|e| !e.info_hash.eq_ignore_ascii_case(&normalized));
         write_json_atomic(&self.library_path(), &entries)?;
 
         if delete_cache {
-            let dir = self.torrent_dir(&normalized);
+            let dir = self.torrent_dir_unlocked(&normalized);
             if dir.exists() {
                 fs::remove_dir_all(&dir)?;
             }
@@ -118,7 +134,9 @@ impl ProjectStore {
     }
 
     pub fn copy_torrent_file(&self, info_hash: &str, src: &Path) -> Result<PathBuf, StoreError> {
-        let dir = self.torrent_dir(info_hash);
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let dir = self.torrent_dir_unlocked(&normalized);
         fs::create_dir_all(&dir)?;
         let dst = dir.join("source.torrent");
         fs::copy(src, &dst)?;
@@ -126,8 +144,9 @@ impl ProjectStore {
     }
 
     pub fn load_torrent_state(&self, info_hash: &str) -> Result<TorrentState, StoreError> {
-        let normalized = normalize_hash(info_hash);
-        let path = self.torrent_state_path(&normalized);
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let path = self.torrent_state_path_unlocked(&normalized);
         match fs::read(&path) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(TorrentState {
@@ -140,13 +159,16 @@ impl ProjectStore {
 
     pub fn save_torrent_state(&self, state: &TorrentState) -> Result<(), StoreError> {
         let mut normalized = state.clone();
-        normalized.info_hash = normalize_hash(&state.info_hash);
-        let path = self.torrent_state_path(&normalized.info_hash);
+        normalized.info_hash = normalize_and_validate_hash(&state.info_hash)?;
+        let _guard = self.lock_io();
+        let path = self.torrent_state_path_unlocked(&normalized.info_hash);
         write_json_atomic(&path, &normalized)
     }
 
     pub fn cleanup_orphaned_tmp_segments(&self, info_hash: &str) -> Result<usize, StoreError> {
-        let seg_dir = self.segments_dir(info_hash);
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let seg_dir = self.torrent_dir_unlocked(&normalized).join("segments");
         let entries = match fs::read_dir(&seg_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
@@ -169,7 +191,43 @@ impl ProjectStore {
     }
 
     pub fn compute_torrent_cache_bytes(&self, info_hash: &str) -> u64 {
-        dir_size_bytes(&self.torrent_dir(info_hash))
+        let Ok(normalized) = normalize_and_validate_hash(info_hash) else {
+            return 0;
+        };
+        let dir = {
+            let _guard = self.lock_io();
+            self.torrent_dir_unlocked(&normalized)
+        };
+        dir_size_bytes(&dir)
+    }
+
+    fn lock_io(&self) -> MutexGuard<'_, ()> {
+        self.io_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn settings_unlocked(&self) -> Result<AppSettings, StoreError> {
+        read_json_or_default(&self.settings_path())
+    }
+
+    fn load_library_unlocked(&self) -> Result<Vec<TorrentEntry>, StoreError> {
+        read_json_or_default(&self.library_path())
+    }
+
+    fn torrents_root_unlocked(&self) -> PathBuf {
+        self.settings_unlocked()
+            .ok()
+            .and_then(|s| s.cache_dir_override)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("torrents"))
+            .unwrap_or_else(|| self.root.join("torrents"))
+    }
+
+    fn torrent_dir_unlocked(&self, normalized_hash: &str) -> PathBuf {
+        self.torrents_root_unlocked().join(normalized_hash)
+    }
+
+    fn torrent_state_path_unlocked(&self, normalized_hash: &str) -> PathBuf {
+        self.torrent_dir_unlocked(normalized_hash).join("state.json")
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -179,14 +237,14 @@ impl ProjectStore {
     fn library_path(&self) -> PathBuf {
         self.root.join("library.json")
     }
-
-    fn torrent_state_path(&self, info_hash: &str) -> PathBuf {
-        self.torrent_dir(info_hash).join("state.json")
-    }
 }
 
-fn normalize_hash(info_hash: &str) -> String {
-    info_hash.trim().to_ascii_lowercase()
+fn normalize_and_validate_hash(info_hash: &str) -> Result<String, StoreError> {
+    let trimmed = info_hash.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(StoreError::InvalidInfoHash(info_hash.to_string()));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
@@ -205,14 +263,19 @@ fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data.json");
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", Uuid::new_v4()));
     let json = serde_json::to_vec_pretty(val)?;
-    {
+    let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(&json)?;
         file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -393,5 +456,117 @@ mod tests {
         store.remove_torrent("cafebabe", false).unwrap();
         assert!(store.find_torrent_by_hash("cafebabe").unwrap().is_none());
         assert!(store.torrent_dir("cafebabe").exists());
+    }
+
+    #[test]
+    fn rejects_invalid_info_hashes_and_prevents_path_escape() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+
+        let src_torrent = dir.path().join("dummy.torrent");
+        std::fs::write(&src_torrent, b"dummy").unwrap();
+
+        let torrents_root = store.torrents_root();
+        let invalid_hashes = ["", "   ", "..", ".", "a/b", "a\\b", "urn:btih:abc", "abc.def", "abc def"];
+
+        for bad in invalid_hashes {
+            let entry = TorrentEntry {
+                info_hash: bad.into(),
+                name: "Bad".into(),
+                source: TorrentSource::Magnet {
+                    uri: "magnet:?xt=urn:btih:bad".into(),
+                },
+                added_at: now,
+                last_opened_at: now,
+                video_count: 0,
+                clip_count: 0,
+            };
+            assert!(
+                matches!(store.upsert_torrent_entry(entry), Err(StoreError::InvalidInfoHash(_))),
+                "upsert should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.find_torrent_by_hash(bad), Err(StoreError::InvalidInfoHash(_))),
+                "find should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.remove_torrent(bad, true), Err(StoreError::InvalidInfoHash(_))),
+                "remove should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.copy_torrent_file(bad, &src_torrent), Err(StoreError::InvalidInfoHash(_))),
+                "copy should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.load_torrent_state(bad), Err(StoreError::InvalidInfoHash(_))),
+                "load_state should reject {bad:?}"
+            );
+            let bad_state = TorrentState {
+                info_hash: bad.into(),
+                videos: vec![],
+            };
+            assert!(
+                matches!(store.save_torrent_state(&bad_state), Err(StoreError::InvalidInfoHash(_))),
+                "save_state should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.cleanup_orphaned_tmp_segments(bad), Err(StoreError::InvalidInfoHash(_))),
+                "cleanup should reject {bad:?}"
+            );
+
+            let t_dir = store.torrent_dir(bad);
+            assert_ne!(t_dir, torrents_root);
+            assert!(t_dir.starts_with(&torrents_root));
+            assert!(store.torrent_data_dir(bad).starts_with(&torrents_root));
+            assert!(store.segments_dir(bad).starts_with(&torrents_root));
+            assert_eq!(store.compute_torrent_cache_bytes(bad), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_upserts_and_state_saves_do_not_lose_updates_or_collide() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+        let now = Utc::now();
+
+        std::thread::scope(|scope| {
+            for i in 0..8usize {
+                let cloned = store.clone();
+                scope.spawn(move || {
+                    for j in 0..5usize {
+                        let hash = format!("hash{i:02}{j:02}");
+                        cloned
+                            .upsert_torrent_entry(TorrentEntry {
+                                info_hash: hash.clone(),
+                                name: format!("Item {i}-{j}"),
+                                source: TorrentSource::Magnet {
+                                    uri: format!("magnet:?xt=urn:btih:{hash}"),
+                                },
+                                added_at: now,
+                                last_opened_at: now,
+                                video_count: j,
+                                clip_count: i,
+                            })
+                            .unwrap();
+
+                        cloned
+                            .save_torrent_state(&TorrentState {
+                                info_hash: hash,
+                                videos: vec![],
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let lib = store.load_library().unwrap();
+        assert_eq!(lib.len(), 40);
+
+        for entry in std::fs::read_dir(store.root()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
+        }
     }
 }
