@@ -15,10 +15,11 @@
 - **Crate & platforms:** Crate name `torrnreel`; targets Windows and macOS.
 - **Static single binary:** Link FFmpeg statically (`ffmpeg-the-third` with `static` feature; Windows `vcpkg` triplet `x64-windows-static-md` + `ffmpeg[openh264]`; macOS static FFmpeg + system frameworks) so end users install nothing extra.
 - **LGPL H.264 export + auto-bitrate:** `clip_exporter` uses `h264_mf` (Windows) / `h264_videotoolbox` (macOS) with `libopenh264` fallback; picks first encoder-supported pixel format from `NV12` / `YUV420P`; enforces even frame dimensions; computes video bitrate automatically from resolution and FPS; encodes audio as `aac` and writes `.mp4` with `movflags=+faststart`.
-- **On-demand torrent downloading:** By default download only `.srt`/`.ass`/`.ssa` files automatically; keep video files strictly on-demand via HTTP `Range` (`206 Partial Content`) unless the user activates **«Скачать видео целиком»**.
+- **On-demand torrent downloading:** By default download only `.srt`/`.ass`/`.ssa` files automatically; keep video files strictly on-demand via HTTP `Range` (`206 Partial Content`) unless the user activates **Download Full Video**.
 - **Local `.torrent` copy:** Copy local `.torrent` files on add to `<app_data>/torrents/<info_hash>/source.torrent`.
 - **InfoHash deduplication:** Adding a `magnet:` or `.torrent` whose `info_hash` is already in `library.json` opens the existing entry without duplicating it.
-- **Parallel chunk downloads without queue:** Subtitle multi-select ("Скачать выбранные"), global timeline click (`[max(0, t-15s), min(dur, t+30s)]`, configurable default 45s), and global timeline drag-select `[start_ms..end_ms]` launch parallel `fetch` tasks immediately with per-task `CancellationToken`, progress, and individual Stop button.
+- **Parallel chunk downloads without queue:** Subtitle multi-select (**Download Selected**), global timeline click (`[max(0, t-15s), min(dur, t+30s)]`, configurable default 45s), and global timeline drag-select `[start_ms..end_ms]` launch parallel `fetch` tasks immediately with per-task `CancellationToken`, progress, and individual Stop button.
+- **English UI:** All user-facing UI strings, buttons, labels, tooltips, and error banners in `LibraryView`, `FilesView`, `PlayerView`, and `Settings` MUST be in English.
 - **No auto-switch on 2nd+ parallel segment:** Completing a second/subsequent parallel chunk does NOT switch the player away from an already open segment; only an empty player opens the first ready segment, or a single-click fetch opens if the user hasn't opened another segment while waiting, or an active segment seamlessly reloads when itself expanded/merged.
 - **Full-video download cleanup rule:** Keep `.mkv` segments in `segments/` while full download is `< 100%`; only upon reaching `100%`, treat the completed file in `torrent_data/` as `[0..duration_ms]` (`segment_start_ms = 0`) and delete the older `.mkv` files in `segments/` for that video file.
 - **Atomic JSON persistence:** Write `library.json` and `state.json` via `*.tmp` + `sync_all()` + `rename`; clean orphaned `*.tmp.mkv` on startup while preserving `librqbit` `pieces`, ready segments, full-download status, and clips.
@@ -43,8 +44,8 @@
 - `src/app.rs` — `TorrNReelApp` (`eframe::App` implementation), command/event channels between UI and `tokio` backend, active download registry, player bridge, settings dialog state.
 - `src/ui/mod.rs` — Shared UI helpers (`format_ms`, error banner, settings modal).
 - `src/ui/library_view.rs` — Level 1 UI (magnet input, `.torrent` picker, add/open, torrent table/cards, delete + cache toggle).
-- `src/ui/files_view.rs` — Level 2 UI (video file list, probe duration, segment/clip counts, «Скачать целиком» / «Остановить» + progress).
-- `src/ui/player_view.rs` — Level 3 UI (top bar with full download + active chunk downloads & individual stop, left subtitle panel with search & checkboxes & «Скачать выбранные», center player + controls + global timeline with click & drag-select + local timeline with `-30s`/`+30s`/scrubber/In-Out/`◀ Кадр`/`Кадр ▶`/`Set In`/`Set Out`, clips/export panel).
+- `src/ui/files_view.rs` — Level 2 UI (video file list, probe duration, segment/clip counts, "Download Full" / "Stop" + progress).
+- `src/ui/player_view.rs` — Level 3 UI (top bar with full download + active chunk downloads & individual stop, left subtitle panel with search & checkboxes & "Download Selected", center player + controls + global timeline with click & drag-select + local timeline with `-30s`/`+30s`/scrubber/Start-End/`◀ Frame`/`Frame ▶`/`Set In [`/`Set Out ]`, clips/export panel).
 - `tests/media_pipeline.rs` — Synthetic 2-audio-track `.mkv` generator + integration tests for `probe_video`, `fetch_range_to_mkv`, `expand_segment`, `media_player` `StepFrame`, and `clip_exporter`.
 
 ---
@@ -902,9 +903,9 @@ Expected: FAIL.
 
 Implement:
 - `TorrNReelApp` holding `Screen::{Library, Files, Player}`, `library: Vec<TorrentEntry>`, `opened_torrent`, `active_video_state`, `active_downloads: Vec<ActiveDownloadTask>`, `pending_single_open_task: Option<String>`, `player: MediaPlayerHandle`, `texture: Option<egui::TextureHandle>`, `banner_error: Option<String>`, `settings_open: bool`, and `tokio` event receiver drained every `update()`.
-- Level 1 (`library_view.rs`): magnet input, «Выбрать `.torrent`» (`rfd::FileDialog`), «Открыть / Добавить», settings gear button, torrent table/cards showing name, video count, disk cache size, clip count, «Открыть» and «Удалить» (with checkbox «Удалить кэш с диска»).
-- Level 2 (`files_view.rs`): «← В библиотеку» button, video list showing relative path, size, duration (if probed), segment & clip counts, full-download status/progress, and «Скачать целиком» / «Остановить» toggle button.
-- Settings modal (`ui/mod.rs`): cache dir override, export dir override, initial chunk window before/after, expand delta.
+- Level 1 (`library_view.rs`, English UI): magnet URI input, "Browse .torrent" (`rfd::FileDialog`), "Open / Add", settings gear button, torrent table/cards showing name, video count, disk cache size, clip count, "Open" and "Remove" (with checkbox "Delete disk cache").
+- Level 2 (`files_view.rs`, English UI): "← Library" button, video list showing relative path, size, duration (if probed), segment & clip counts, full-download status/progress, and "Download Full" / "Stop" toggle button.
+- Settings modal (`ui/mod.rs`, English UI): cache dir override, export dir override, initial chunk window before/after, expand delta.
 
 - [ ] **Step 4: Run tests and `cargo check` to verify pass**
 
@@ -951,14 +952,14 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement `src/ui/player_view.rs` and wire `src/main.rs`**
 
-Implement Level 3 `PlayerView` matching the spec:
-- **Top bar:** `← Назад` (Level 2 if `video_count >= 2` else Level 1), video filename, **«Скачать видео целиком»** / **«Остановить»** button + percentage progress, and compact active parallel chunk downloads strip showing each running task's range/label, progress bar, and individual **«Остановить» (`×`)** button.
-- **Left panel (Subtitles):** subtitle selector combo box, search input, **«Скачать выбранные (N)»** button, scrollable matches with checkboxes `[ ] [HH:MM:SS] Text`. Checking boxes + «Скачать выбранные» launches parallel downloads for all checked cues; clicking text jumps if covered or fetches with `open_when_ready = true`. Compact empty-state message when torrent has no subtitles.
+Implement Level 3 `PlayerView` (all UI strings in English) matching the spec:
+- **Top bar:** `← Back` (Level 2 if `video_count >= 2` else Level 1), video filename, **Download Full Video** / **Stop** button + percentage progress, and compact active parallel chunk downloads strip showing each running task's range/label, progress bar, and individual **Stop (`×`)** button.
+- **Left panel (Subtitles):** subtitle selector combo box, search input, **Download Selected (N)** button, scrollable matches with checkboxes `[ ] [HH:MM:SS] Text`. Checking boxes + **Download Selected** launches parallel downloads for all checked cues; clicking text jumps if covered or fetches with `open_when_ready = true`. Compact empty-state message ("No external subtitle files in this torrent") when torrent has no subtitles.
 - **Center area:**
   - Aspect-ratio-preserving video canvas (`egui::TextureHandle`) + transport controls (`Play`/`Pause`, current time / duration, volume slider, audio track selector).
-  - **Global timeline (`0 .. duration_ms`):** painted custom widget showing base track, completed segments (teal/blue; full bar when `is_fully_downloaded`), active downloading chunks (striped/pulsing with cancel button), saved clips (orange blocks — clicking switches to covering segment and sets `In`/`Out`), and playhead. Click on empty spot triggers `fetch_segment(T)`; **drag-select** draws selection overlay and on mouse release immediately starts parallel `fetch_range(start_ms, end_ms)` (following the no-auto-switch rule when a segment is already open).
-  - **Local timeline (`seg_start .. seg_end`):** **«← -30с»** and **«+30с →»** expand buttons, current playback scrubber, **`Начало`** and **`Конец`** range sliders + `◀ Кадр` / `Кадр ▶` + `По плееру [` / `По плееру ]` buttons. Also shows hint when user tries to drag markers to segment edges.
-- **Bottom/right panel (Clips & Export):** clip title input, `start – end` + duration display, **«Экспортировать в MP4»** (saves/updates `ClipRecord` and starts background `clip_exporter`) with progress bar, **«Сохранить разметку»**, saved clips list with jump button, export status, and «Открыть папку / файл» button (`explorer /select,...` on Windows, `open -R ...` on macOS). Non-modal error banner on failures.
+  - **Global timeline (`0 .. duration_ms`):** painted custom widget showing base track, completed segments (teal/blue; full bar when `is_fully_downloaded`), active downloading chunks (striped/pulsing with cancel button), saved clips (orange blocks — clicking switches to covering segment and sets `Start`/`End`), and playhead. Click on empty spot triggers `fetch_segment(T)`; **drag-select** draws selection overlay and on mouse release immediately starts parallel `fetch_range(start_ms, end_ms)` (following the no-auto-switch rule when a segment is already open).
+  - **Local timeline (`seg_start .. seg_end`):** **← -30s** and **+30s →** expand buttons, current playback scrubber, **Start** and **End** range sliders + `◀ Frame` / `Frame ▶` + `Set In [` / `Set Out ]` buttons. Also shows a hint when markers reach segment edges ("Expand segment with -30s / +30s to widen bounds").
+- **Bottom/right panel (Clips & Export):** clip title input, `start – end` + duration display, **Export MP4** (saves/updates `ClipRecord` and starts background `clip_exporter`) with progress bar, **Save Markers**, saved clips list with jump button, export status, and **Open Folder** / **Reveal File** button (`explorer /select,...` on Windows, `open -R ...` on macOS). Non-modal error banner on failures.
 - **Production `src/main.rs`:** initialize tracing, FFmpeg, multi-threaded `tokio::Runtime`, `ProjectStore`, `TorrentEngine`, clean orphaned `.tmp.mkv` on startup, and launch `eframe::run_native("TorrNReel", ...)`.
 
 - [ ] **Step 4: Run full test suite and `cargo build`**
@@ -1005,4 +1006,4 @@ Check `target\release\torrnreel.exe` imports via Visual Studio `dumpbin /depende
 
 - [ ] **Step 2: Live run verification**
 
-Launch `target\release\torrnreel.exe` (and test with the user's magnet link once provided) verifying all 3 UI levels, subtitle search/multi-select download, global timeline click + drag-select parallel downloads + individual stop, full video download + stop/completion cleanup, frame-step `◀ Кадр`/`Кадр ▶`, and `.mp4` export.
+Launch `target\release\torrnreel.exe` (and test with the user's magnet link once provided) verifying all 3 UI levels, subtitle search/multi-select download, global timeline click + drag-select parallel downloads + individual stop, full video download + stop/completion cleanup, frame-step `◀ Frame`/`Frame ▶`, and `.mp4` export.
