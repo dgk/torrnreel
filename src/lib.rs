@@ -5,7 +5,13 @@ pub mod subtitle_index;
 pub mod torrent_engine;
 
 pub fn init_media() -> Result<(), ffmpeg_the_third::Error> {
-    ffmpeg_the_third::init()
+    static NETWORK_INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    ffmpeg_the_third::init()?;
+    let ret = *NETWORK_INIT.get_or_init(|| unsafe { ffmpeg_the_third::ffi::avformat_network_init() });
+    if ret < 0 {
+        return Err(ffmpeg_the_third::Error::from(ret));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

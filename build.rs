@@ -14,6 +14,10 @@ fn main() {
             "shlwapi",
             "gdi32",
             "vfw32",
+            "secur32",
+            "ncrypt",
+            "crypt32",
+            "ws2_32",
             "mfuuid",
             "strmiids",
         ] {
