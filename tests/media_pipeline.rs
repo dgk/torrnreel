@@ -1082,13 +1082,13 @@ fn player_audio_track_switching_and_playback_without_errors() {
         "unexpected error on LoadSegment(auto_play=true): {init_events:?}"
     );
 
-    // Switch between audio track 0, 1, 2 (stream index 1 & 2, plus 0 fallback) while playing
+    // Switch between 0-based audio track ordinals 0, 1, and out-of-range fallback 99 while playing
     player.send(PlayerCommand::SetAudioTrack(0)).unwrap();
     std::thread::sleep(Duration::from_millis(120));
     player.send(PlayerCommand::SetAudioTrack(1)).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
-    player.send(PlayerCommand::SetAudioTrack(2)).unwrap();
     std::thread::sleep(Duration::from_millis(150));
+    player.send(PlayerCommand::SetAudioTrack(99)).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
     player.send(PlayerCommand::SetVolume(0.0)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     player.send(PlayerCommand::SetVolume(0.8)).unwrap();
@@ -1298,6 +1298,116 @@ fn player_handles_video_only_file_and_error_recovery() {
             _ => false,
         }),
         "expected clock-only playback to advance on video-only file: {all:?}"
+    );
+
+    player.shutdown();
+}
+
+#[test]
+fn player_playback_emits_early_sequential_frames_without_startup_skip() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: src_path,
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: true,
+        })
+        .unwrap();
+
+    let (init_events, started) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(started, "expected initial frame: {init_events:?}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    player.send(PlayerCommand::Pause).unwrap();
+    let (play_events, paused) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(paused);
+
+    let frame_times: Vec<u64> = init_events
+        .into_iter()
+        .chain(play_events)
+        .filter_map(|e| match e {
+            PlayerEvent::FrameReady { global_ms, .. } => Some(global_ms),
+            _ => None,
+        })
+        .collect();
+
+    let early_frames: Vec<u64> = frame_times
+        .iter()
+        .copied()
+        .filter(|&ms| (1..=300).contains(&ms))
+        .collect();
+    assert!(
+        early_frames.len() >= 4,
+        "expected sequential early frames inside 1..=300ms (no ~350ms prebuffer drop), got early={early_frames:?}, all={frame_times:?}"
+    );
+
+    player.shutdown();
+}
+
+#[test]
+fn player_paused_load_then_play_advances_cleanly() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: src_path,
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: false,
+        })
+        .unwrap();
+
+    let (init_events, loaded) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(loaded, "expected LoadSegment to emit paused state: {init_events:?}");
+    assert!(
+        init_events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::FrameReady { .. })),
+        "expected initial FrameReady: {init_events:?}"
+    );
+
+    player.send(PlayerCommand::Play).unwrap();
+    let (start_events, started) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: true })
+    });
+    assert!(started, "expected PlaybackStateChanged(playing: true): {start_events:?}");
+
+    std::thread::sleep(Duration::from_millis(450));
+    player.send(PlayerCommand::Pause).unwrap();
+    let (play_events, paused) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(paused);
+    let combined: Vec<PlayerEvent> = start_events.into_iter().chain(play_events).collect();
+    assert!(!combined.iter().any(|e| matches!(e, PlayerEvent::Error(_))));
+    let early: Vec<u64> = combined
+        .iter()
+        .filter_map(|e| match e {
+            PlayerEvent::FrameReady { global_ms, .. } if (1..=350).contains(global_ms) => {
+                Some(*global_ms)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        early.len() >= 3,
+        "expected early frames after paused LoadSegment -> Play, got early={early:?}, all={combined:?}"
     );
 
     player.shutdown();

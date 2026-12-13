@@ -17,6 +17,7 @@ const AUDIO_OUTPUT_CHANNELS: u16 = 2;
 const AUDIO_PREBUFFER_MS: u64 = 350;
 const AUDIO_MAX_QUEUED_FRAMES: usize = (AUDIO_OUTPUT_RATE as usize) * 2;
 const AUDIO_POLL_BATCH_SAMPLES: usize = 1_024;
+const MAX_QUEUED_VIDEO_FRAMES: usize = 32;
 const POSITION_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_millis(15);
 const STEP_BACKWARD_SEEK_MARGIN_MS: u64 = 2_000;
@@ -271,20 +272,18 @@ impl Iterator for StreamingAudioSource {
         if self.queue.shutdown.load(Ordering::Acquire) {
             return None;
         }
-        if !self.queue.active.load(Ordering::Acquire) {
-            self.local_buf.clear();
-            self.channel_phase = 0;
+        self.sync_epoch();
+        if self.channel_phase == 0 && !self.queue.active.load(Ordering::Acquire) {
             return Some(0.0);
         }
 
-        self.sync_epoch();
         if self.local_buf.is_empty()
             && let Ok(mut guard) = self.queue.inner.lock()
         {
-            let current_epoch = self.queue.epoch.load(Ordering::Acquire);
-            if current_epoch != self.local_epoch {
+            let current = self.queue.epoch.load(Ordering::Acquire);
+            if current != self.local_epoch {
                 self.local_buf.clear();
-                self.local_epoch = current_epoch;
+                self.local_epoch = current;
                 self.channel_phase = 0;
             }
             let available = guard.samples.len();
@@ -415,7 +414,7 @@ struct LoadedMedia {
     demux_eof: bool,
     video_eof: bool,
     audio_eof: bool,
-    next_video_frame: Option<(u64, ffmpeg::frame::Video)>,
+    video_queue: VecDeque<(u64, ffmpeg::frame::Video)>,
     last_emitted_local_ms: u64,
     last_position_emit_instant: Instant,
     clock_anchor_local_ms: u64,
@@ -476,7 +475,7 @@ impl LoadedMedia {
             demux_eof: false,
             video_eof: false,
             audio_eof: audio_stream_idx.is_none(),
-            next_video_frame: None,
+            video_queue: VecDeque::new(),
             last_emitted_local_ms: 0,
             last_position_emit_instant: now,
             clock_anchor_local_ms: 0,
@@ -497,7 +496,7 @@ impl LoadedMedia {
         self.demux_eof = false;
         self.video_eof = false;
         self.audio_eof = self.audio_stream_idx.is_none();
-        self.next_video_frame = None;
+        self.video_queue.clear();
         self.audio_stream_started = false;
         self.needs_resync_seek = false;
         Ok(())
@@ -733,9 +732,9 @@ impl WorkerState {
             return;
         };
         let need_reseek =
-            media.needs_resync_seek || (media.video_eof && media.next_video_frame.is_none());
+            media.needs_resync_seek || (media.video_eof && media.video_queue.is_empty());
         if need_reseek {
-            let resume_local = if media.video_eof && media.next_video_frame.is_none() {
+            let resume_local = if media.video_eof && media.video_queue.is_empty() {
                 0
             } else {
                 media.clock_anchor_local_ms
@@ -781,7 +780,7 @@ impl WorkerState {
         let chosen = if delta_frames >= 0 {
             step_forward(&mut media, target_local_ms, delta_frames as usize)
         } else {
-            step_backward(&mut media, target_local_ms, (-delta_frames) as usize)
+            step_backward(&mut media, target_local_ms, delta_frames.unsigned_abs() as usize)
         };
 
         match chosen {
@@ -795,7 +794,7 @@ impl WorkerState {
                         media.clock_anchor_local_ms = chosen_pts_ms;
                         media.clock_anchor_instant = now;
                         media.audio_anchor_local_ms = chosen_pts_ms;
-                        media.next_video_frame = None;
+                        media.video_queue.clear();
                         media.needs_resync_seek = true;
 
                         self.emit(PlayerEvent::FrameReady {
@@ -883,18 +882,26 @@ impl WorkerState {
     }
 
     fn handle_set_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let clamped = volume.clamp(0.0, 2.0);
         let was_muted = self.volume <= 0.0001;
         let now_muted = clamped <= 0.0001;
 
         if let Some(media) = self.loaded.as_mut() {
-            let now_ms =
+            if !was_muted && now_muted {
                 media.snapshot_wall_clock(self.playing, self.volume, self.audio_out.as_ref());
-            if was_muted
+            } else if was_muted
                 && !now_muted
                 && let Some(out) = self.audio_out.as_ref()
+                && media.audio_stream_idx.is_some()
+                && media.audio_stream_started
+                && !out.queue.drained.load(Ordering::Acquire)
             {
-                media.audio_anchor_local_ms = now_ms.saturating_sub(out.queue.played_ms());
+                let audio_ms = media.audio_anchor_local_ms.saturating_add(out.queue.played_ms());
+                media.clock_anchor_local_ms = audio_ms;
+                media.clock_anchor_instant = Instant::now();
             }
         }
 
@@ -947,6 +954,8 @@ impl WorkerState {
         media.clock_anchor_instant = now;
         media.audio_anchor_local_ms = landed_local_ms;
         media.audio_stream_started = false;
+        media.needs_resync_seek =
+            !decode_audio && self.audio_out.is_some() && media.audio_stream_idx.is_some();
 
         if decode_audio && let Some(out) = self.audio_out.as_ref() {
             for (a_pts_ms, samples) in buffered_audio {
@@ -981,19 +990,24 @@ impl WorkerState {
                     .audio_out
                     .as_ref()
                     .is_some_and(|out| out.queue.queued_ms() < AUDIO_PREBUFFER_MS);
-            let need_video = media.next_video_frame.is_none() && !media.video_eof;
+            let need_video = media.video_queue.is_empty() && !media.video_eof;
             let audio_queue_full = self
                 .audio_out
                 .as_ref()
                 .is_some_and(|out| out.queue.queued_frames() >= AUDIO_MAX_QUEUED_FRAMES);
+            let video_queue_full = media.video_queue.len() >= MAX_QUEUED_VIDEO_FRAMES;
 
-            if (!need_audio && !need_video) || (need_audio && !need_video && audio_queue_full) {
+            if (!need_audio && !need_video)
+                || (need_audio && !need_video && (audio_queue_full || video_queue_full))
+            {
                 break;
             }
 
             match media.next_decoded_item(decode_audio) {
                 Ok(DecodedStep::Video { pts_ms, frame }) => {
-                    media.next_video_frame = Some((pts_ms, frame));
+                    if media.video_queue.len() < MAX_QUEUED_VIDEO_FRAMES {
+                        media.video_queue.push_back((pts_ms, frame));
+                    }
                     if !need_audio {
                         break;
                     }
@@ -1025,9 +1039,9 @@ impl WorkerState {
 
         let clock_local_ms = media.current_clock_local_ms(self.volume, self.audio_out.as_ref());
 
-        let wait = if let Some((v_pts_ms, _)) = media.next_video_frame.as_ref() {
+        let wait = if let Some((v_pts_ms, _)) = media.video_queue.front() {
             if *v_pts_ms <= clock_local_ms {
-                let (pts_ms, frame) = media.next_video_frame.take().unwrap();
+                let (pts_ms, frame) = media.video_queue.pop_front().unwrap();
                 match media.frame_to_rgba(&frame) {
                     Ok((rgba, width, height)) => {
                         let global_ms = local_to_global_ms(media.segment_start_ms, pts_ms);
@@ -1333,9 +1347,11 @@ fn resolve_audio_stream_index(
         return None;
     }
     match requested {
-        Some(idx) if audio_indices.contains(&idx) => Some(idx),
-        Some(idx) if idx < audio_indices.len() => Some(audio_indices[idx]),
-        _ => audio_indices.first().copied(),
+        Some(ordinal) => audio_indices
+            .get(ordinal)
+            .copied()
+            .or_else(|| audio_indices.first().copied()),
+        None => audio_indices.first().copied(),
     }
 }
 
@@ -1643,5 +1659,193 @@ mod tests {
             (955..=965).contains(&total_frames),
             "expected 20ms total ~960 frames after EOF flush, got {total_frames}"
         );
+    }
+
+    #[test]
+    fn streaming_audio_source_preserves_buffer_and_phase_across_pause() {
+        let queue = SharedAudioQueue::new();
+        let mut src = StreamingAudioSource::new(queue.clone());
+
+        queue.push_interleaved(&[0.1, -0.1, 0.2, -0.2, 0.3, -0.3]);
+        queue.active.store(true, Ordering::Release);
+
+        // Consume frame 0 (L, R) and half of frame 1 (L only, channel_phase == 1)
+        assert_eq!(src.next(), Some(0.1));
+        assert_eq!(src.next(), Some(-0.1));
+        assert_eq!(src.next(), Some(0.2));
+        assert_eq!(queue.played_frames.load(Ordering::Acquire), 1);
+
+        // Pause mid-stereo-frame: completes current R sample, then outputs silence without dropping frame 2
+        queue.active.store(false, Ordering::Release);
+        assert_eq!(src.next(), Some(-0.2));
+        assert_eq!(queue.played_frames.load(Ordering::Acquire), 2);
+        assert_eq!(src.next(), Some(0.0));
+        assert_eq!(src.next(), Some(0.0));
+        assert_eq!(queue.played_frames.load(Ordering::Acquire), 2);
+
+        // Resume: frame 2 (0.3, -0.3) is still intact!
+        queue.active.store(true, Ordering::Release);
+        assert_eq!(src.next(), Some(0.3));
+        assert_eq!(src.next(), Some(-0.3));
+        assert_eq!(queue.played_frames.load(Ordering::Acquire), 3);
+    }
+
+    fn create_tiny_two_audio_mkv(path: &Path) {
+        crate::init_media().unwrap();
+        let mut octx = ffmpeg::format::output_as(path, "matroska").unwrap();
+
+        let v_codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MPEG4).unwrap();
+        let mut v_enc = ffmpeg::codec::Context::new_with_codec(v_codec)
+            .encoder()
+            .video()
+            .unwrap();
+        v_enc.set_width(64);
+        v_enc.set_height(64);
+        v_enc.set_format(ffmpeg::format::Pixel::YUV420P);
+        v_enc.set_time_base(ffmpeg::Rational(1, 25));
+        v_enc.set_frame_rate(Some(ffmpeg::Rational(25, 1)));
+        let mut v_enc = v_enc.open_as(v_codec).unwrap();
+        {
+            let mut s = octx.add_stream(v_codec).unwrap();
+            s.copy_parameters_from_context(&v_enc);
+            s.set_time_base(ffmpeg::Rational(1, 1000));
+        }
+
+        let a_codec = ffmpeg::encoder::find(ffmpeg::codec::Id::AAC).unwrap();
+        let mut open_a = || {
+            let mut a_enc = ffmpeg::codec::Context::new_with_codec(a_codec)
+                .encoder()
+                .audio()
+                .unwrap();
+            a_enc.set_rate(48_000);
+            a_enc.set_format(ffmpeg::format::Sample::F32(
+                ffmpeg::format::sample::Type::Planar,
+            ));
+            a_enc.set_ch_layout(ffmpeg::ChannelLayout::STEREO);
+            a_enc.set_time_base(ffmpeg::Rational(1, 48_000));
+            let a_enc = a_enc.open_as(a_codec).unwrap();
+            let mut s = octx.add_stream(a_codec).unwrap();
+            s.copy_parameters_from_context(&a_enc);
+            s.set_time_base(ffmpeg::Rational(1, 1000));
+            (a_enc, s.index())
+        };
+        let (mut a1, a1_idx) = open_a();
+        let (mut a2, a2_idx) = open_a();
+
+        octx.write_header().unwrap();
+        let v_tb = octx.stream(0).unwrap().time_base();
+        let a1_tb = octx.stream(a1_idx).unwrap().time_base();
+        let a2_tb = octx.stream(a2_idx).unwrap().time_base();
+
+        let mut vf = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        vf.data_mut(0).fill(128);
+        vf.data_mut(1).fill(128);
+        vf.data_mut(2).fill(128);
+        vf.set_pts(Some(0));
+        v_enc.send_frame(&vf).unwrap();
+        let mut pkt = ffmpeg::Packet::empty();
+        while v_enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(0);
+            pkt.rescale_ts(ffmpeg::Rational(1, 25), v_tb);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+        v_enc.send_eof().unwrap();
+        while v_enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(0);
+            pkt.rescale_ts(ffmpeg::Rational(1, 25), v_tb);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        for (enc, idx, tb) in [(&mut a1, a1_idx, a1_tb), (&mut a2, a2_idx, a2_tb)] {
+            let mut af = ffmpeg::frame::Audio::new(
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+                1024,
+                ffmpeg::ChannelLayoutMask::STEREO,
+            );
+            af.set_rate(48_000);
+            af.plane_mut::<f32>(0).fill(0.0);
+            af.plane_mut::<f32>(1).fill(0.0);
+            af.set_pts(Some(0));
+            enc.send_frame(&af).unwrap();
+            while enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(idx);
+                pkt.rescale_ts(ffmpeg::Rational(1, 48_000), tb);
+                pkt.set_position(-1);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+            enc.send_eof().unwrap();
+            while enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(idx);
+                pkt.rescale_ts(ffmpeg::Rational(1, 48_000), tb);
+                pkt.set_position(-1);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn worker_set_audio_track_ordinal_resync_and_unmute_clock_sync() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("two_tracks.mkv");
+        create_tiny_two_audio_mkv(&path);
+
+        let ictx = ffmpeg::format::input(&path).unwrap();
+        assert_eq!(resolve_audio_stream_index(&ictx, None), Some(1));
+        assert_eq!(resolve_audio_stream_index(&ictx, Some(0)), Some(1));
+        assert_eq!(resolve_audio_stream_index(&ictx, Some(1)), Some(2));
+        assert_eq!(resolve_audio_stream_index(&ictx, Some(42)), Some(1));
+        drop(ictx);
+
+        let (event_tx, _event_rx) = mpsc::channel();
+        let audio_out = AudioOutput::try_open();
+        let mut state = WorkerState {
+            playing: false,
+            volume: 1.0,
+            desired_audio_stream: None,
+            audio_out,
+            loaded: None,
+            event_tx,
+            repaint_cb: Arc::new(|| {}),
+        };
+
+        // Paused LoadSegment marks needs_resync_seek when audio output + audio stream exist
+        state.handle_load_segment(path, 0, 25.0, None, false);
+        let media = state.loaded.as_ref().unwrap();
+        assert_eq!(media.audio_stream_idx, Some(1));
+        assert_eq!(media.needs_resync_seek, state.audio_out.is_some());
+
+        // Strictly 0-based SetAudioTrack switches between stream 1 and stream 2
+        state.handle_set_audio_track(1);
+        assert_eq!(state.loaded.as_ref().unwrap().audio_stream_idx, Some(2));
+        state.handle_set_audio_track(0);
+        assert_eq!(state.loaded.as_ref().unwrap().audio_stream_idx, Some(1));
+        state.handle_set_audio_track(99);
+        assert_eq!(state.loaded.as_ref().unwrap().audio_stream_idx, Some(1));
+
+        // Unmuting preserves audio_anchor_local_ms and syncs clock_anchor_local_ms to audio clock
+        if state.audio_out.is_some() {
+            {
+                let media = state.loaded.as_mut().unwrap();
+                media.audio_anchor_local_ms = 1_000;
+                media.audio_stream_started = true;
+                media.clock_anchor_local_ms = 1_500;
+            }
+            state
+                .audio_out
+                .as_ref()
+                .unwrap()
+                .queue
+                .played_frames
+                .store(48_000 / 2, Ordering::Release); // 500ms played -> audio=1500ms
+            state.handle_set_volume(0.0); // mute snapshots
+            state.loaded.as_mut().unwrap().clock_anchor_local_ms = 1_999; // simulate wall drift while muted
+            state.handle_set_volume(0.75); // unmute should sync to audio clock (1500ms)
+            let media = state.loaded.as_ref().unwrap();
+            assert_eq!(media.audio_anchor_local_ms, 1_000);
+            assert_eq!(media.clock_anchor_local_ms, 1_500);
+        }
     }
 }
