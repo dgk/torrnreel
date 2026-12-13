@@ -2,11 +2,15 @@ use ffmpeg_the_third as ffmpeg;
 use ffmpeg_the_third::rescale::Rescale;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use torrnreel::chunk_cache::{
     ChunkCacheError, fetch_range_to_mkv, is_range_covered, local_to_global_ms, probe_video,
     reconcile_and_rebuild_segments,
 };
+use torrnreel::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
 use torrnreel::model::VideoFileState;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -799,6 +803,504 @@ fn probe_and_chunk_reconcile_eof_collapse_reuses_open_segment() {
     assert!(!raw_tail.exists());
     assert_eq!(video.segments.len(), 1);
     drop(open_handle);
+}
+
+fn collect_until<F>(
+    player: &MediaPlayerHandle,
+    timeout: Duration,
+    mut pred: F,
+) -> (Vec<PlayerEvent>, bool)
+where
+    F: FnMut(&PlayerEvent) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        match player.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(ev) => {
+                let matched = pred(&ev);
+                events.push(ev);
+                if matched {
+                    return (events, true);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    (events, false)
+}
+
+#[test]
+fn player_load_segment_emits_rgba_frame_and_maps_global_ms() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = repaints.clone();
+    let mut player = MediaPlayerHandle::spawn(Arc::new(move || {
+        repaints_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: src_path.clone(),
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: false,
+        })
+        .unwrap();
+
+    let (events, found) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(found, "expected FrameReady after LoadSegment, got {events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+        "unexpected error event: {events:?}"
+    );
+    assert!(repaints.load(Ordering::Relaxed) >= 1, "expected repaint callback");
+
+    let frame = events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::FrameReady {
+                rgba,
+                width,
+                height,
+                global_ms,
+            } => Some((rgba, *width, *height, *global_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(frame.1, WIDTH);
+    assert_eq!(frame.2, HEIGHT);
+    assert_eq!(frame.0.len(), (WIDTH * HEIGHT * 4) as usize);
+    assert!(frame.3 <= 50, "expected global_ms near 0, got {}", frame.3);
+
+    // Also test non-zero segment_start_ms with initial_global_ms seek
+    let seg_path = tmp.path().join("seg_2000_4000.mkv");
+    let cancel = CancellationToken::new();
+    let (seg_start_ms, _) = fetch_range_to_mkv(
+        &src_path.to_string_lossy(),
+        &seg_path,
+        2_000,
+        4_000,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    let target_global = seg_start_ms + 500;
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: seg_path,
+            segment_start_ms: seg_start_ms,
+            fps: f64::from(FPS),
+            initial_global_ms: Some(target_global),
+            auto_play: false,
+        })
+        .unwrap();
+
+    let (events2, found2) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(found2, "expected FrameReady for offset segment, got {events2:?}");
+    let landed = events2
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::FrameReady {
+                width,
+                height,
+                global_ms,
+                ..
+            } => Some((*width, *height, *global_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(landed.0, WIDTH);
+    assert_eq!(landed.1, HEIGHT);
+    assert!(
+        landed.2.abs_diff(target_global) <= 60,
+        "expected global_ms near {target_global}, got {}",
+        landed.2
+    );
+
+    player.send(PlayerCommand::Shutdown).unwrap();
+    player.shutdown();
+}
+
+#[test]
+fn player_step_frame_forward_and_backward() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: src_path,
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: false,
+        })
+        .unwrap();
+    let (_, loaded) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(loaded, "initial LoadSegment did not emit FrameReady");
+
+    // Step +1 frame from 1000ms -> ~1040ms (+/- 20ms at 25fps)
+    player
+        .send(PlayerCommand::StepFrame {
+            target_ms: 1_000,
+            delta_frames: 1,
+        })
+        .unwrap();
+    let (fwd_events, fwd_done) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::StepFrameResult { .. })
+    });
+    assert!(fwd_done, "missing StepFrameResult for +1: {fwd_events:?}");
+    assert!(
+        !fwd_events.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+        "unexpected error on forward step: {fwd_events:?}"
+    );
+    let (fwd_target, fwd_landed) = fwd_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::StepFrameResult {
+                target_ms,
+                landed_ms,
+            } => Some((*target_ms, *landed_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(fwd_target, 1_000);
+    assert!(
+        (1_020..=1_060).contains(&fwd_landed),
+        "expected forward step near 1040ms (+/- 20ms), got {fwd_landed}ms"
+    );
+    let fwd_rgba = fwd_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::FrameReady {
+                rgba,
+                width,
+                height,
+                global_ms,
+            } => Some((rgba.clone(), *width, *height, *global_ms)),
+            _ => None,
+        })
+        .expect("expected FrameReady for forward step");
+    assert_eq!(fwd_rgba.1, WIDTH);
+    assert_eq!(fwd_rgba.2, HEIGHT);
+    assert_eq!(fwd_rgba.0.len(), (WIDTH * HEIGHT * 4) as usize);
+    assert_eq!(fwd_rgba.3, fwd_landed);
+
+    // Step -1 frame from 1000ms -> ~960ms (+/- 20ms at 25fps)
+    player
+        .send(PlayerCommand::StepFrame {
+            target_ms: 1_000,
+            delta_frames: -1,
+        })
+        .unwrap();
+    let (bwd_events, bwd_done) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::StepFrameResult { .. })
+    });
+    assert!(bwd_done, "missing StepFrameResult for -1: {bwd_events:?}");
+    assert!(
+        !bwd_events.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+        "unexpected error on backward step: {bwd_events:?}"
+    );
+    let (bwd_target, bwd_landed) = bwd_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::StepFrameResult {
+                target_ms,
+                landed_ms,
+            } => Some((*target_ms, *landed_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(bwd_target, 1_000);
+    assert!(
+        (940..=980).contains(&bwd_landed),
+        "expected backward step near 960ms (+/- 20ms), got {bwd_landed}ms"
+    );
+    let bwd_rgba = bwd_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::FrameReady {
+                rgba,
+                width,
+                height,
+                global_ms,
+            } => Some((rgba.clone(), *width, *height, *global_ms)),
+            _ => None,
+        })
+        .expect("expected FrameReady for backward step");
+    assert_eq!(bwd_rgba.1, WIDTH);
+    assert_eq!(bwd_rgba.2, HEIGHT);
+    assert_eq!(bwd_rgba.3, bwd_landed);
+    assert_ne!(
+        fwd_rgba.0, bwd_rgba.0,
+        "forward and backward stepped frames should have distinct pixel contents"
+    );
+
+    player.shutdown();
+}
+
+#[test]
+fn player_audio_track_switching_and_playback_without_errors() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: src_path,
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: true,
+        })
+        .unwrap();
+
+    let (init_events, started) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(started, "expected initial frame: {init_events:?}");
+    assert!(
+        !init_events.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+        "unexpected error on LoadSegment(auto_play=true): {init_events:?}"
+    );
+
+    // Switch between audio track 0, 1, 2 (stream index 1 & 2, plus 0 fallback) while playing
+    player.send(PlayerCommand::SetAudioTrack(0)).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    player.send(PlayerCommand::SetAudioTrack(1)).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    player.send(PlayerCommand::SetAudioTrack(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    player.send(PlayerCommand::SetVolume(0.0)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    player.send(PlayerCommand::SetVolume(0.8)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    player.send(PlayerCommand::Pause).unwrap();
+    let (play_events, paused) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(paused, "expected PlaybackStateChanged(playing: false): {play_events:?}");
+
+    let all_events: Vec<PlayerEvent> = init_events.into_iter().chain(play_events).collect();
+    assert!(
+        !all_events.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+        "unexpected PlayerEvent::Error during track switch / playback: {all_events:?}"
+    );
+    let progressed = all_events.iter().any(|e| match e {
+        PlayerEvent::FrameReady { global_ms, .. } => *global_ms > 40,
+        PlayerEvent::PositionUpdated(ms) => *ms > 40,
+        _ => false,
+    });
+    assert!(
+        progressed,
+        "expected playback position/frames to advance during playback: {all_events:?}"
+    );
+
+    player.shutdown();
+}
+
+#[test]
+fn player_seek_global_step_offset_segment_and_play_resume() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let seg_path = tmp.path().join("offset_seg.mkv");
+    let cancel = CancellationToken::new();
+    let (seg_start_ms, _) = fetch_range_to_mkv(
+        &src_path.to_string_lossy(),
+        &seg_path,
+        2_000,
+        5_000,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: seg_path,
+            segment_start_ms: seg_start_ms,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: false,
+        })
+        .unwrap();
+    let (_, loaded) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(loaded);
+
+    let seek_target = seg_start_ms + 1_200;
+    player.send(PlayerCommand::SeekGlobal(seek_target)).unwrap();
+    let (seek_events, seeked) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(seeked, "expected FrameReady after SeekGlobal: {seek_events:?}");
+    let seek_landed = seek_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::FrameReady { global_ms, .. } => Some(*global_ms),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        seek_landed.abs_diff(seek_target) <= 60,
+        "expected SeekGlobal near {seek_target}, got {seek_landed}"
+    );
+
+    let step_anchor = seg_start_ms + 1_000;
+    player
+        .send(PlayerCommand::StepFrame {
+            target_ms: step_anchor,
+            delta_frames: -1,
+        })
+        .unwrap();
+    let (step_events, stepped) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::StepFrameResult { .. })
+    });
+    assert!(stepped, "expected StepFrameResult on offset segment: {step_events:?}");
+    let step_landed = step_events
+        .iter()
+        .find_map(|e| match e {
+            PlayerEvent::StepFrameResult { landed_ms, .. } => Some(*landed_ms),
+            _ => None,
+        })
+        .unwrap();
+    let expected_back = step_anchor - 40;
+    assert!(
+        step_landed.abs_diff(expected_back) <= 20,
+        "expected offset segment -1 step near {expected_back}, got {step_landed}"
+    );
+
+    // Resuming Play after StepFrame should advance cleanly from stepped position
+    player.send(PlayerCommand::Play).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    player.send(PlayerCommand::Pause).unwrap();
+    let (resume_events, paused) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(paused);
+    assert!(!resume_events
+        .iter()
+        .any(|e| matches!(e, PlayerEvent::Error(_))));
+    let advanced_after_resume = resume_events.iter().any(|e| match e {
+        PlayerEvent::FrameReady { global_ms, .. } => *global_ms > step_landed + 40,
+        PlayerEvent::PositionUpdated(ms) => *ms > step_landed + 40,
+        _ => false,
+    });
+    assert!(
+        advanced_after_resume,
+        "expected Play after StepFrame to advance past {step_landed}: {resume_events:?}"
+    );
+
+    player.shutdown();
+}
+
+#[test]
+fn player_handles_video_only_file_and_error_recovery() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    // Strip audio tracks into a video-only .mkv container
+    let video_only_path = tmp.path().join("video_only.mkv");
+    {
+        let mut ictx = ffmpeg::format::input(&src_path).unwrap();
+        let mut octx = ffmpeg::format::output_as(&video_only_path, "matroska").unwrap();
+        let v_stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let v_idx = v_stream.index();
+        let in_tb = v_stream.time_base();
+        {
+            let mut out_s = octx.add_stream(None::<ffmpeg::Codec>).unwrap();
+            out_s.set_parameters(v_stream.parameters());
+            unsafe {
+                (*out_s.parameters_mut().as_mut_ptr()).codec_tag = 0;
+            }
+            out_s.set_rate(v_stream.rate());
+            out_s.set_avg_frame_rate(v_stream.avg_frame_rate());
+        }
+        octx.write_header().unwrap();
+        let out_tb = octx.stream(0).unwrap().time_base();
+        for item in ictx.packets() {
+            let (_, mut pkt) = item.unwrap();
+            if pkt.stream() == v_idx {
+                pkt.set_stream(0);
+                pkt.rescale_ts(in_tb, out_tb);
+                pkt.set_position(-1);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: tmp.path().join("does_not_exist.mkv"),
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: false,
+        })
+        .unwrap();
+    let (err_events, got_err) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::Error(_))
+    });
+    assert!(got_err, "expected Error on missing segment: {err_events:?}");
+
+    // Worker stays healthy and loads video-only file next
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: video_only_path,
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: None,
+            auto_play: true,
+        })
+        .unwrap();
+    let (init_events, got_frame) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(got_frame, "expected FrameReady on video-only mkv: {init_events:?}");
+    std::thread::sleep(Duration::from_millis(250));
+    player.send(PlayerCommand::Pause).unwrap();
+    let (play_events, paused) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::PlaybackStateChanged { playing: false })
+    });
+    assert!(paused);
+    let all: Vec<PlayerEvent> = init_events.into_iter().chain(play_events).collect();
+    assert!(!all.iter().any(|e| matches!(e, PlayerEvent::Error(_))));
+    assert!(
+        all.iter().any(|e| match e {
+            PlayerEvent::FrameReady { global_ms, .. } => *global_ms > 80,
+            PlayerEvent::PositionUpdated(ms) => *ms > 80,
+            _ => false,
+        }),
+        "expected clock-only playback to advance on video-only file: {all:?}"
+    );
+
+    player.shutdown();
 }
 
 
