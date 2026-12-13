@@ -1,0 +1,30 @@
+[package]
+name = "torrnreel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chardetng = "1.0.0"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+eframe = "0.38.0"
+encoding_rs = "0.8.44"
+ffmpeg-the-third = { version = "6.0.0", features = ["static"] }
+futures = "0.3"
+librqbit = { version = "9.1.0", features = ["http-api", "tracing-subscriber-utils"] }
+rfd = "0.18.0"
+rodio = "0.23.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
