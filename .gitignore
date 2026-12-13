@@ -1,0 +1,5 @@
+/.worktrees/
+/.superpowers/
+/target/
+*.tmp
+*.tmp.mkv
