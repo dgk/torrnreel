@@ -142,18 +142,22 @@ pub fn selected_subtitle_source(video: &VideoFileState) -> Option<SubtitleSource
     }
 }
 
-/// Returns `true` only when an async subtitle load still matches the active torrent, video, and selection.
+/// Returns `true` only when an async subtitle load still matches the active torrent, video, selection, and generation.
+#[allow(clippy::too_many_arguments)]
 pub fn should_apply_loaded_subtitles(
     opened_info_hash: Option<&str>,
     active_video_id: Option<usize>,
     selected_subtitle_source: Option<SubtitleSource>,
+    expected_seq: u64,
     loaded_info_hash: &str,
     loaded_file_id: usize,
     loaded_subtitle_source: SubtitleSource,
+    loaded_seq: u64,
 ) -> bool {
     opened_info_hash == Some(loaded_info_hash)
         && active_video_id == Some(loaded_file_id)
         && selected_subtitle_source == Some(loaded_subtitle_source)
+        && expected_seq == loaded_seq
 }
 
 /// Returns `true` if a newly probed video without external subtitles should default to `Embedded(0)`.
@@ -226,6 +230,7 @@ enum AppAsyncEvent {
         source: SubtitleSource,
         cues: Vec<SubtitleCue>,
         segments_missing_subtitles: bool,
+        seq: u64,
     },
     ExportProgress {
         clip_id: String,
@@ -271,6 +276,7 @@ pub struct TorrNReelApp {
     pub active_subtitles: Vec<SubtitleCue>,
     pub active_subtitle_source: Option<SubtitleSource>,
     pub loading_subtitle_source: Option<SubtitleSource>,
+    pub subtitle_load_seq: u64,
     pub active_segments_missing_subtitles: bool,
     pub probing_video_id: Option<usize>,
     pub probe_error: Option<String>,
@@ -339,6 +345,7 @@ impl TorrNReelApp {
             active_subtitles: Vec::new(),
             active_subtitle_source: None,
             loading_subtitle_source: None,
+            subtitle_load_seq: 0,
             active_segments_missing_subtitles: false,
             probing_video_id: None,
             probe_error: None,
@@ -568,6 +575,7 @@ impl TorrNReelApp {
         self.active_subtitles.clear();
         self.active_subtitle_source = None;
         self.loading_subtitle_source = None;
+        self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
         self.active_segments_missing_subtitles = false;
         self.probing_video_id = None;
         self.probe_error = None;
@@ -606,6 +614,7 @@ impl TorrNReelApp {
                 self.active_subtitles.clear();
                 self.active_subtitle_source = None;
                 self.loading_subtitle_source = None;
+                self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
                 self.active_segments_missing_subtitles = false;
                 self.probing_video_id = None;
                 self.probe_error = None;
@@ -638,6 +647,7 @@ impl TorrNReelApp {
         self.active_subtitles.clear();
         self.active_subtitle_source = None;
         self.loading_subtitle_source = None;
+        self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
         self.active_segments_missing_subtitles = false;
         self.probe_error = None;
         self.player_ui.reset_for_video();
@@ -783,6 +793,8 @@ impl TorrNReelApp {
     ) {
         let source = SubtitleSource::External(subtitle_file_id);
         self.loading_subtitle_source = Some(source);
+        self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
+        let seq = self.subtitle_load_seq;
         let engine = Arc::clone(&self.engine);
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
@@ -805,6 +817,7 @@ impl TorrNReelApp {
                         source,
                         cues,
                         segments_missing_subtitles: false,
+                        seq,
                     });
                 }
                 Err(err) => {
@@ -854,6 +867,8 @@ impl TorrNReelApp {
             return;
         }
 
+        self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
+        let seq = self.subtitle_load_seq;
         self.loading_subtitle_source = Some(source);
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
@@ -895,6 +910,7 @@ impl TorrNReelApp {
                 source,
                 cues,
                 segments_missing_subtitles,
+                seq,
             });
             repaint();
         });
@@ -1012,6 +1028,7 @@ impl TorrNReelApp {
         }
         self.active_subtitle_source = source;
         self.loading_subtitle_source = None;
+        self.subtitle_load_seq = self.subtitle_load_seq.wrapping_add(1);
         self.active_subtitles.clear();
         self.active_segments_missing_subtitles = false;
         self.player_ui.checked_cue_indices.clear();
@@ -1982,8 +1999,9 @@ impl TorrNReelApp {
                 source,
                 cues,
                 segments_missing_subtitles,
+                seq,
             } => {
-                if self.loading_subtitle_source == Some(source) {
+                if seq == self.subtitle_load_seq && self.loading_subtitle_source == Some(source) {
                     self.loading_subtitle_source = None;
                 }
                 let opened_hash = self.opened_torrent.as_ref().map(|t| t.info_hash.as_str());
@@ -1992,9 +2010,11 @@ impl TorrNReelApp {
                     opened_hash,
                     self.active_video_id,
                     selected_sub,
+                    self.subtitle_load_seq,
                     &info_hash,
                     file_id,
                     source,
+                    seq,
                 ) {
                     self.active_subtitle_source = Some(source);
                     self.active_subtitles = cues;
@@ -2426,44 +2446,65 @@ mod tests {
             Some("abc"),
             Some(0),
             None,
+            1,
             "abc",
             0,
-            SubtitleSource::External(1)
+            SubtitleSource::External(1),
+            1
         ));
         // User switched to another subtitle (External(2) or Embedded(0)) while External(1) was loading -> rejected
         assert!(!should_apply_loaded_subtitles(
             Some("abc"),
             Some(0),
             Some(SubtitleSource::External(2)),
+            2,
             "abc",
             0,
-            SubtitleSource::External(1)
+            SubtitleSource::External(1),
+            1
         ));
         assert!(!should_apply_loaded_subtitles(
             Some("abc"),
             Some(0),
             Some(SubtitleSource::Embedded(0)),
+            2,
             "abc",
             0,
-            SubtitleSource::External(1)
+            SubtitleSource::External(1),
+            1
+        ));
+        // Older generation of same Embedded(0) finishes late -> rejected
+        assert!(!should_apply_loaded_subtitles(
+            Some("abc"),
+            Some(0),
+            Some(SubtitleSource::Embedded(0)),
+            5,
+            "abc",
+            0,
+            SubtitleSource::Embedded(0),
+            4
         ));
         // User switched to another video (1) -> rejected
         assert!(!should_apply_loaded_subtitles(
             Some("abc"),
             Some(1),
             Some(SubtitleSource::Embedded(0)),
+            3,
             "abc",
             0,
-            SubtitleSource::Embedded(0)
+            SubtitleSource::Embedded(0),
+            3
         ));
-        // Matching torrent, active video, and selected subtitle -> accepted
+        // Matching torrent, active video, selected subtitle, and sequence -> accepted
         assert!(should_apply_loaded_subtitles(
             Some("abc"),
             Some(0),
             Some(SubtitleSource::Embedded(0)),
+            5,
             "abc",
             0,
-            SubtitleSource::Embedded(0)
+            SubtitleSource::Embedded(0),
+            5
         ));
     }
 

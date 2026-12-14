@@ -466,7 +466,13 @@ fn render_subtitles_panel(
     file_id: usize,
     subtitle_files: &[crate::model::TorrentFileInfo],
 ) {
-    ui.heading("Subtitles");
+    ui.horizontal(|ui| {
+        ui.heading("Subtitles");
+        if app.loading_subtitle_source.is_some() && !app.active_subtitles.is_empty() {
+            ui.spinner();
+            ui.small("Updating...");
+        }
+    });
     ui.add_space(4.0);
 
     let embedded_tracks = app
@@ -582,54 +588,61 @@ fn render_subtitles_panel(
         .active_video_state()
         .is_some_and(|v| v.is_fully_downloaded);
 
+    let is_external_source =
+        matches!(selected_source, Some(crate::app::SubtitleSource::External(_)));
     let selected_count = app.player_ui.checked_cue_indices.len();
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let can_batch = selected_count > 0 && duration_ms > 0 && !is_fully_downloaded;
-        if ui
-            .add_enabled(
-                can_batch,
-                egui::Button::new(format!("Download Selected ({selected_count})")),
-            )
-            .on_disabled_hover_text(if is_fully_downloaded {
-                "Full video is already downloaded"
-            } else if duration_ms == 0 {
-                "Waiting for video duration probe"
-            } else {
-                "Check one or more subtitle cues first"
-            })
-            .clicked()
-        {
-            let mut indices: Vec<usize> = app.player_ui.checked_cue_indices.drain().collect();
-            indices.sort_unstable();
-            let before = app.settings.initial_chunk_before_ms;
-            let after = app.settings.initial_chunk_after_ms;
-            let targets: Vec<(u64, u64)> = indices
-                .into_iter()
-                .filter_map(|idx| app.active_subtitles.get(idx).map(|c| c.start_ms))
-                .map(|t| chunk_cache::compute_point_window(t, duration_ms, before, after))
-                .filter(|(s, e)| e > s)
-                .collect();
+    if is_external_source {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let can_batch = selected_count > 0 && duration_ms > 0 && !is_fully_downloaded;
+            if ui
+                .add_enabled(
+                    can_batch,
+                    egui::Button::new(format!("Download Selected ({selected_count})")),
+                )
+                .on_disabled_hover_text(if is_fully_downloaded {
+                    "Full video is already downloaded"
+                } else if duration_ms == 0 {
+                    "Waiting for video duration probe"
+                } else {
+                    "Check one or more subtitle cues first"
+                })
+                .clicked()
+            {
+                let mut indices: Vec<usize> = app.player_ui.checked_cue_indices.drain().collect();
+                indices.sort_unstable();
+                let before = app.settings.initial_chunk_before_ms;
+                let after = app.settings.initial_chunk_after_ms;
+                let targets: Vec<(u64, u64)> = indices
+                    .into_iter()
+                    .filter_map(|idx| app.active_subtitles.get(idx).map(|c| c.start_ms))
+                    .map(|t| chunk_cache::compute_point_window(t, duration_ms, before, after))
+                    .filter(|(s, e)| e > s)
+                    .collect();
 
-            for (start_ms, end_ms) in targets {
-                let label = format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms));
-                app.spawn_chunk_download_for_active_video(
-                    start_ms,
-                    end_ms,
-                    false,
-                    None,
-                    label,
-                );
+                for (start_ms, end_ms) in targets {
+                    let label = format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms));
+                    app.spawn_chunk_download_for_active_video(
+                        start_ms,
+                        end_ms,
+                        false,
+                        None,
+                        label,
+                    );
+                }
             }
-        }
-        if selected_count > 0 && ui.small_button("Uncheck All").clicked() {
-            app.player_ui.checked_cue_indices.clear();
-        }
-    });
+            if selected_count > 0 && ui.small_button("Uncheck All").clicked() {
+                app.player_ui.checked_cue_indices.clear();
+            }
+        });
+    }
 
     ui.separator();
 
-    if selected_source.is_some() && app.loading_subtitle_source == selected_source {
+    if selected_source.is_some()
+        && app.loading_subtitle_source == selected_source
+        && app.active_subtitles.is_empty()
+    {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label("Loading subtitle cues...");
@@ -711,7 +724,8 @@ fn render_subtitles_panel(
                 let mut checked = app.player_ui.checked_cue_indices.contains(&cue_idx);
 
                 ui.horizontal(|ui| {
-                    if !is_fully_downloaded
+                    if is_external_source
+                        && !is_fully_downloaded
                         && ui.checkbox(&mut checked, "").changed()
                     {
                         if checked {
@@ -725,9 +739,18 @@ fn render_subtitles_panel(
                     let prefix = if covered { "▶" } else { "⬇" };
                     let label_text =
                         format!("{prefix} [{}] {}", ui::format_ms(cue.start_ms), one_line);
+                    let is_current_cue = app.player_position_ms >= cue.start_ms
+                        && app.player_position_ms <= cue.end_ms;
+                    let rich_label = if is_current_cue {
+                        egui::RichText::new(label_text)
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 210, 255))
+                    } else {
+                        egui::RichText::new(label_text)
+                    };
                     let resp = ui
                         .add(
-                            egui::Button::new(label_text)
+                            egui::Button::new(rich_label)
                                 .frame(false)
                                 .wrap_mode(egui::TextWrapMode::Truncate),
                         )
