@@ -62,6 +62,23 @@ pub fn should_auto_open_segment(
     active_segment_id.is_none() || (open_when_ready && !user_switched_manually)
 }
 
+/// Determines whether a completed chunk task should auto-open in the player.
+///
+/// Superseded single-open tasks (where a newer `pending_single_open_task` replaced
+/// `task_id`) are prevented from hijacking the player ahead of the latest click.
+pub fn should_auto_open_completed_task(
+    active_segment_id: Option<&str>,
+    open_when_ready: bool,
+    is_pending_single_open: bool,
+    user_switched_manually: bool,
+) -> bool {
+    should_auto_open_segment(
+        active_segment_id,
+        open_when_ready && is_pending_single_open,
+        user_switched_manually,
+    )
+}
+
 /// Action plan for opening a saved clip in the player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedClipOpenPlan {
@@ -130,6 +147,9 @@ enum AppAsyncEvent {
     TorrentRemoved {
         library: Vec<TorrentEntry>,
         cache_bytes: HashMap<String, u64>,
+    },
+    TorrentClosed {
+        info_hash: String,
     },
     VideoProbed {
         info_hash: String,
@@ -204,6 +224,7 @@ pub struct TorrNReelApp {
     engine_rx: UnboundedReceiver<EngineEvent>,
     ui_tx: UnboundedSender<AppAsyncEvent>,
     ui_rx: UnboundedReceiver<AppAsyncEvent>,
+    closing_torrents: HashMap<String, tokio::sync::watch::Receiver<bool>>,
 }
 
 impl TorrNReelApp {
@@ -270,6 +291,7 @@ impl TorrNReelApp {
             engine_rx,
             ui_tx,
             ui_rx,
+            closing_torrents: HashMap::new(),
         }
     }
 
@@ -354,8 +376,11 @@ impl TorrNReelApp {
         let store = Arc::clone(&self.store);
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
+        let pending_closes: Vec<tokio::sync::watch::Receiver<bool>> =
+            self.closing_torrents.values().cloned().collect();
 
         self.rt.spawn(async move {
+            await_pending_closes(pending_closes).await;
             let open_res = match &source {
                 TorrentSource::Magnet { uri } => engine.open_magnet(uri).await,
                 TorrentSource::TorrentFile {
@@ -418,12 +443,20 @@ impl TorrNReelApp {
         let store = Arc::clone(&self.store);
         let engine = Arc::clone(&self.engine);
         let ui_tx = self.ui_tx.clone();
-        let hash = info_hash.to_string();
+        let hash = info_hash.trim().to_ascii_lowercase();
         let repaint = self.repaint_trigger();
+        let pending_closes: Vec<tokio::sync::watch::Receiver<bool>> = self
+            .closing_torrents
+            .get(&hash)
+            .cloned()
+            .into_iter()
+            .collect();
 
+        self.delete_cache_on_remove.remove(info_hash);
         self.delete_cache_on_remove.remove(&hash);
 
         self.rt.spawn(async move {
+            await_pending_closes(pending_closes).await;
             let _ = engine.close_torrent(&hash).await;
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 store.remove_torrent(&hash, delete_cache)?;
@@ -459,12 +492,9 @@ impl TorrNReelApp {
     pub fn back_to_library(&mut self) {
         let _ = self.player.send(PlayerCommand::Pause);
         if let Some(opened) = self.opened_torrent.take() {
-            let engine = Arc::clone(&self.engine);
             let hash = opened.info_hash;
             self.active_downloads.retain(|t| t.info_hash != hash);
-            self.rt.spawn(async move {
-                let _ = engine.close_torrent(&hash).await;
-            });
+            self.spawn_close_torrent(hash);
         }
         self.torrent_state = None;
         self.active_video_id = None;
@@ -552,7 +582,7 @@ impl TorrNReelApp {
             .player
             .send(PlayerCommand::SetVolume(self.player_volume));
 
-        let (need_probe, sub_file_id, fps, duration_ms, existing_local) = {
+        let (need_probe, sub_file_id, fps, duration_ms, existing_local, local_full_missing) = {
             let v_state = self
                 .torrent_state
                 .as_ref()
@@ -565,11 +595,13 @@ impl TorrNReelApp {
                 .and_then(|v| v.probe.as_ref())
                 .map_or(0, |p| p.duration_ms);
             let sub_id = v_state.and_then(|v| v.selected_subtitle_file_id);
+            let was_fully_downloaded = v_state.is_some_and(|v| v.is_fully_downloaded);
 
             let local_full = self
                 .engine
                 .local_file_path(&opened.info_hash, file_id)
                 .map(|p| (FULL_DOWNLOAD_SEGMENT_ID.to_string(), p, 0u64, duration_ms));
+            let local_full_missing = was_fully_downloaded && local_full.is_none();
             let first_segment = v_state.and_then(|v| {
                 let seg_dir = self.store.segments_dir(&opened.info_hash);
                 v.segments.iter().find_map(|seg| {
@@ -585,8 +617,12 @@ impl TorrNReelApp {
                 fps,
                 duration_ms,
                 local_full.or(first_segment),
+                local_full_missing,
             )
         };
+        if local_full_missing {
+            self.reload_opened_torrent_state(&opened.info_hash);
+        }
 
         if let Some((seg_id, path, start_ms, end_ms)) = existing_local {
             let track_seg_id = (seg_id != FULL_DOWNLOAD_SEGMENT_ID).then(|| seg_id.clone());
@@ -882,24 +918,25 @@ impl TorrNReelApp {
         let duration_ms = v_state.probe.as_ref().map_or(0, |p| p.duration_ms);
         let fps = v_state.probe.as_ref().map_or(0.0, |p| p.fps);
 
-        if v_state.is_fully_downloaded
-            && let Some(local_path) = self.engine.local_file_path(info_hash, file_id)
-        {
-            if self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID) {
-                self.seek_global(target_ms);
-            } else {
-                self.switch_to_loaded_file(
-                    info_hash,
-                    file_id,
-                    FULL_DOWNLOAD_SEGMENT_ID.to_string(),
-                    local_path,
-                    0,
-                    fps,
-                    target_ms,
-                    true,
-                );
+        if v_state.is_fully_downloaded {
+            if let Some(local_path) = self.engine.local_file_path(info_hash, file_id) {
+                if self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID) {
+                    self.seek_global(target_ms);
+                } else {
+                    self.switch_to_loaded_file(
+                        info_hash,
+                        file_id,
+                        FULL_DOWNLOAD_SEGMENT_ID.to_string(),
+                        local_path,
+                        0,
+                        fps,
+                        target_ms,
+                        true,
+                    );
+                }
+                return;
             }
-            return;
+            self.reload_opened_torrent_state(info_hash);
         }
 
         if let Some(seg) = crate::chunk_cache::find_covering_segment(&v_state.segments, target_ms)
@@ -995,6 +1032,17 @@ impl TorrNReelApp {
                         fps,
                         clip.start_ms,
                         true,
+                    );
+                } else {
+                    self.reload_opened_torrent_state(info_hash);
+                    let label =
+                        format!("{}–{}", ui::format_ms(clip.start_ms), ui::format_ms(clip.end_ms));
+                    self.spawn_chunk_download_for_active_video(
+                        clip.start_ms,
+                        clip.end_ms,
+                        true,
+                        Some(clip.start_ms),
+                        label,
                     );
                 }
             }
@@ -1225,10 +1273,13 @@ impl TorrNReelApp {
             return;
         };
 
-        let covering_source = if v_state.is_fully_downloaded
-            && let Some(local_path) = self.engine.local_file_path(&info_hash, file_id)
-        {
-            Some((local_path, 0u64))
+        let covering_source = if v_state.is_fully_downloaded {
+            if let Some(local_path) = self.engine.local_file_path(&info_hash, file_id) {
+                Some((local_path, 0u64))
+            } else {
+                self.reload_opened_torrent_state(&info_hash);
+                None
+            }
         } else {
             let seg_dir = self.store.segments_dir(&info_hash);
             v_state.segments.iter().find_map(|seg| {
@@ -1415,7 +1466,9 @@ impl TorrNReelApp {
                 open_when_ready,
             } => {
                 self.active_downloads.retain(|t| t.task_id != task_id);
-                if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
+                let is_pending_single_open =
+                    self.pending_single_open_task.as_deref() == Some(task_id.as_str());
+                if is_pending_single_open {
                     self.pending_single_open_task = None;
                 }
                 let target_pos = if self
@@ -1443,9 +1496,10 @@ impl TorrNReelApp {
                         self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID);
                     let should_reload = !is_full_open
                         && (outcome.currently_open_was_absorbed
-                            || should_auto_open_segment(
+                            || should_auto_open_completed_task(
                                 self.active_segment_id.as_deref(),
                                 open_when_ready,
+                                is_pending_single_open,
                                 self.user_switched_manually,
                             ));
                     if should_reload {
@@ -1599,6 +1653,15 @@ impl TorrNReelApp {
             } => {
                 self.library = library;
                 self.cache_bytes_by_hash = cache_bytes;
+            }
+            AppAsyncEvent::TorrentClosed { info_hash } => {
+                if self
+                    .closing_torrents
+                    .get(&info_hash)
+                    .is_some_and(|rx| *rx.borrow())
+                {
+                    self.closing_torrents.remove(&info_hash);
+                }
             }
             AppAsyncEvent::VideoProbed {
                 info_hash,
@@ -1772,6 +1835,26 @@ impl TorrNReelApp {
         }
     }
 
+    fn spawn_close_torrent(&mut self, hash: String) {
+        let normalized = hash.trim().to_ascii_lowercase();
+        let prev_close = self.closing_torrents.get(&normalized).cloned();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        self.closing_torrents.insert(normalized.clone(), done_rx);
+
+        let engine = Arc::clone(&self.engine);
+        let ui_tx = self.ui_tx.clone();
+        let repaint = self.repaint_trigger();
+        self.rt.spawn(async move {
+            await_pending_closes(prev_close.into_iter().collect()).await;
+            let _ = engine.close_torrent(&normalized).await;
+            let _ = done_tx.send(true);
+            let _ = ui_tx.send(AppAsyncEvent::TorrentClosed {
+                info_hash: normalized,
+            });
+            repaint();
+        });
+    }
+
     fn reload_opened_torrent_state(&mut self, info_hash: &str) {
         if !self
             .opened_torrent
@@ -1820,6 +1903,12 @@ impl eframe::App for TorrNReelApp {
     fn on_exit(&mut self) {
         self.player.shutdown();
         self.cleanup_pending_deletes();
+    }
+}
+
+async fn await_pending_closes(pending_closes: Vec<tokio::sync::watch::Receiver<bool>>) {
+    for mut rx in pending_closes {
+        let _ = rx.wait_for(|done| *done).await;
     }
 }
 
@@ -1903,17 +1992,18 @@ fn sync_opened_torrent_to_store(
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedClipOpenPlan, Screen, back_screen_from_player, initial_screen_for_video_count,
-        plan_saved_clip_open, should_apply_loaded_subtitles, should_auto_open_segment,
-        sync_opened_torrent_to_store,
+        SavedClipOpenPlan, Screen, await_pending_closes, back_screen_from_player,
+        initial_screen_for_video_count, plan_saved_clip_open, should_apply_loaded_subtitles,
+        should_auto_open_completed_task, should_auto_open_segment, sync_opened_torrent_to_store,
     };
     use crate::model::{
         ClipRecord, FileKind, SegmentRecord, TorrentFileInfo, TorrentSource, VideoFileState,
     };
     use crate::project_store::ProjectStore;
-    use crate::torrent_engine::OpenedTorrent;
+    use crate::torrent_engine::{OpenedTorrent, TorrentEngine, TorrentEngineOptions};
     use chrono::Utc;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     #[test]
@@ -1945,6 +2035,20 @@ mod tests {
         // Explicit single-click wait (open_when_ready = true) only opens if user did NOT switch manually.
         assert!(should_auto_open_segment(Some("seg_1"), true, false));
         assert!(!should_auto_open_segment(Some("seg_1"), true, true));
+
+        // Superseded single-open task must NOT hijack when a newer click owns pending_single_open_task.
+        assert!(!should_auto_open_completed_task(
+            Some("seg_1"),
+            true,
+            false,
+            false
+        ));
+        assert!(should_auto_open_completed_task(
+            Some("seg_1"),
+            true,
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -2079,5 +2183,85 @@ mod tests {
             0,
             1
         ));
+    }
+
+    #[tokio::test]
+    async fn immediate_reopen_waits_for_pending_close_before_opening() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src_media");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("movie.mkv"), vec![0x1A; 32 * 1024]).unwrap();
+        std::fs::write(
+            src_dir.join("movie.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+        let created = librqbit::create_torrent(
+            &src_dir,
+            librqbit::CreateTorrentOptions {
+                name: Some("reopen_race_pack"),
+                trackers: vec![],
+                piece_length: Some(16 * 1024),
+            },
+            &spawner,
+        )
+        .await
+        .unwrap();
+        let torrent_path = dir.path().join("reopen.torrent");
+        std::fs::write(&torrent_path, created.as_bytes().unwrap()).unwrap();
+
+        let store = Arc::new(ProjectStore::with_root(dir.path().join("app_data")).unwrap());
+        let engine = Arc::new(
+            TorrentEngine::new_with_options(
+                store,
+                TorrentEngineOptions {
+                    disable_dht: true,
+                    disable_lsd: true,
+                    disable_trackers: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+
+        let opened = engine.open_torrent_file(&torrent_path).await.unwrap();
+        let hash = opened.info_hash.clone();
+        let sub_id = opened.subtitle_files()[0].file_id;
+
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let close_handle = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let hash = hash.clone();
+            async move {
+                // Delay close execution so the reopen task would otherwise race ahead.
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                engine.close_torrent(&hash).await.unwrap();
+                let _ = done_tx.send(true);
+            }
+        });
+
+        let open_handle = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let torrent_path = torrent_path.clone();
+            async move {
+                await_pending_closes(vec![done_rx]).await;
+                engine.open_torrent_file(&torrent_path).await.unwrap()
+            }
+        });
+
+        let (close_res, open_res) = tokio::join!(close_handle, open_handle);
+        close_res.unwrap();
+        let reopened = open_res.unwrap();
+        assert_eq!(reopened.info_hash, hash);
+        // The reopened torrent must remain active in the engine (not detached by close_torrent).
+        assert_eq!(
+            engine.selected_file_ids(&hash),
+            Some(std::collections::HashSet::from([sub_id]))
+        );
+
+        engine.shutdown().await;
     }
 }

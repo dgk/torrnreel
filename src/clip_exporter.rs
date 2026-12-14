@@ -522,6 +522,7 @@ fn export_clip_to_tmp(
     let mut sws: Option<ffmpeg::software::scaling::Context> = None;
     let mut enc_v_frame = ffmpeg::frame::Video::new(candidate.pixel_format, out_w, out_h);
     let mut video_done = false;
+    let mut video_demux_done = false;
     let mut video_frames_encoded = 0usize;
     let mut next_min_v_pts = 0i64;
     let mut last_v_dts: Option<i64> = None;
@@ -534,7 +535,7 @@ fn export_clip_to_tmp(
     let mut demux_eof = false;
     loop {
         let audio_done = audio_pipe.as_ref().is_none_or(|p| p.done);
-        if video_done && audio_done {
+        if (video_done || video_demux_done) && audio_done {
             break;
         }
 
@@ -543,7 +544,7 @@ fn export_clip_to_tmp(
             Ok(()) => {
                 let pkt_stream = pkt.stream();
                 if pkt_stream == v_in_idx {
-                    if video_done {
+                    if video_done || video_demux_done {
                         if let Some(ts) = pkt.pts().or_else(|| pkt.dts()) {
                             let ts_us = ts.rescale(v_in_tb, ffmpeg::rescale::TIME_BASE);
                             if ts_us > local_end_us.saturating_add(DEMUX_TAIL_GUARD_US)
@@ -590,7 +591,9 @@ fn export_clip_to_tmp(
                         if let Some(ts) = pkt.pts().or_else(|| pkt.dts()) {
                             let ts_us = ts.rescale(pipe.in_tb, ffmpeg::rescale::TIME_BASE);
                             if ts_us > local_end_us.saturating_add(DEMUX_TAIL_GUARD_US) {
-                                video_done = true;
+                                // Stop reading more packets once audio is well past clip end,
+                                // while leaving `video_done` false until `v_dec` is flushed.
+                                video_demux_done = true;
                             }
                         }
                         continue;

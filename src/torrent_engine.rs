@@ -776,12 +776,17 @@ pub fn compute_only_files_set(
         .collect()
 }
 
+struct ActiveFullDownload {
+    run_id: Uuid,
+    cancel: CancellationToken,
+}
+
 struct ManagedEntry {
     handle: Arc<ManagedTorrent>,
     files: Vec<TorrentFileInfo>,
     full_video_ids: HashSet<usize>,
     fully_downloaded_video_ids: HashSet<usize>,
-    full_download_tasks: HashMap<usize, CancellationToken>,
+    full_download_tasks: HashMap<usize, ActiveFullDownload>,
 }
 
 enum TaskKindHandle {
@@ -793,6 +798,7 @@ enum TaskKindHandle {
     FullDownload {
         info_hash: String,
         file_id: usize,
+        run_id: Uuid,
         cancel: CancellationToken,
     },
 }
@@ -997,7 +1003,24 @@ impl TorrentEngine {
             let finalized = entry.fully_downloaded_video_ids.contains(&file_id);
             (entry.handle.clone(), file_info, finalized)
         };
-        if file_info.kind == FileKind::Video && !is_finalized_video {
+
+        let output_folder = handle.output_folder().to_path_buf();
+        let candidate = output_folder.join(&file_info.relative_path);
+        if file_info.kind == FileKind::Video {
+            if !is_finalized_video {
+                return None;
+            }
+            if is_complete_file_on_disk(&output_folder, &file_info) {
+                return Some(candidate);
+            }
+            // Finalized video is missing or incomplete on disk: clear state so user can re-download.
+            {
+                let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&hash) {
+                    entry.fully_downloaded_video_ids.remove(&file_id);
+                }
+            }
+            clear_finalized_video_in_store(&self.store, &hash, file_id);
             return None;
         }
 
@@ -1013,7 +1036,6 @@ impl TorrentEngine {
             return None;
         }
 
-        let candidate = handle.output_folder().join(&file_info.relative_path);
         candidate.is_file().then_some(candidate)
     }
 
@@ -1258,22 +1280,12 @@ impl TorrentEngine {
             (name, files)
         })?;
 
+        let output_folder = handle.output_folder().to_path_buf();
         let pers_fully_downloaded: HashSet<usize> = tokio::task::spawn_blocking({
             let store = self.store.clone();
             let hash = hash.to_string();
-            move || {
-                store
-                    .load_torrent_state(&hash)
-                    .map(|state| {
-                        state
-                            .videos
-                            .into_iter()
-                            .filter(|v| v.is_fully_downloaded)
-                            .map(|v| v.file_id)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
+            let files = files.clone();
+            move || verify_finalized_videos_on_disk(&store, &hash, &output_folder, &files)
         })
         .await
         .unwrap_or_default();
@@ -1291,9 +1303,7 @@ impl TorrentEngine {
                 });
             entry.handle = handle.clone();
             entry.files = files.clone();
-            entry
-                .fully_downloaded_video_ids
-                .extend(pers_fully_downloaded);
+            entry.fully_downloaded_video_ids = pers_fully_downloaded;
             compute_only_files_set(&entry.files, &entry.full_video_ids)
         };
 
@@ -1402,7 +1412,7 @@ impl TorrentEngine {
         let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
         let _op_guard = op_lock.lock().await;
 
-        let (handle, file_info, only_files, cancel_token, task_id, was_in_full_ids, inserted_task) = {
+        let (handle, file_info, only_files, started_task, task_id, was_in_full_ids) = {
             let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get_mut(&hash)
@@ -1420,37 +1430,43 @@ impl TorrentEngine {
             let was_in_full_ids = !entry.full_video_ids.insert(file_id);
             let only_files = compute_only_files_set(&entry.files, &entry.full_video_ids);
             let task_id = Self::full_download_task_id(&hash, file_id);
-            let (cancel_token, inserted_task) = match entry.full_download_tasks.entry(file_id) {
+            let started_task = match entry.full_download_tasks.entry(file_id) {
                 std::collections::hash_map::Entry::Vacant(vacant) => {
                     let token = self.shutdown_token.child_token();
-                    vacant.insert(token.clone());
-                    (Some(token), true)
+                    let run_id = Uuid::new_v4();
+                    vacant.insert(ActiveFullDownload {
+                        run_id,
+                        cancel: token.clone(),
+                    });
+                    Some((run_id, token))
                 }
-                std::collections::hash_map::Entry::Occupied(_) => (None, false),
+                std::collections::hash_map::Entry::Occupied(_) => None,
             };
             (
                 entry.handle.clone(),
                 file_info,
                 only_files,
-                cancel_token,
+                started_task,
                 task_id,
                 was_in_full_ids,
-                inserted_task,
             )
         };
 
         let setup_res = apply_full_download_start(&self.session, &handle, &only_files).await;
         if let Err(err) = setup_res {
-            if let Some(restored) =
-                self.rollback_full_download_state(&hash, file_id, was_in_full_ids, inserted_task)
-                && restored != only_files
+            if let Some(restored) = self.rollback_full_download_state(
+                &hash,
+                file_id,
+                was_in_full_ids,
+                started_task.as_ref().map(|(run_id, _)| *run_id),
+            ) && restored != only_files
             {
                 let _ = self.session.update_only_files(&handle, &restored).await;
             }
             return Err(err);
         }
 
-        let Some(cancel) = cancel_token else {
+        let Some((run_id, cancel)) = started_task else {
             return Ok(());
         };
 
@@ -1461,6 +1477,7 @@ impl TorrentEngine {
                 TaskKindHandle::FullDownload {
                     info_hash: hash.clone(),
                     file_id,
+                    run_id,
                     cancel: cancel.clone(),
                 },
             );
@@ -1634,14 +1651,27 @@ impl TorrentEngine {
 
             {
                 let mut guard = torrents.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get_mut(&hash) {
+                if let Some(entry) = guard.get_mut(&hash)
+                    && entry
+                        .full_download_tasks
+                        .get(&file_id)
+                        .is_some_and(|active| active.run_id == run_id)
+                {
                     entry.full_download_tasks.remove(&file_id);
                 }
             }
-            task_tokens
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&task_id);
+            {
+                let mut tasks = task_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    tasks.get(&task_id),
+                    Some(TaskKindHandle::FullDownload {
+                        run_id: stored_run_id,
+                        ..
+                    }) if *stored_run_id == run_id
+                ) {
+                    tasks.remove(&task_id);
+                }
+            }
         });
 
         Ok(())
@@ -1653,25 +1683,28 @@ impl TorrentEngine {
         let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
         let _op_guard = op_lock.lock().await;
 
-        let (handle, only_files, cancelled_token) = {
+        let (handle, only_files, cancelled_task) = {
             let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get_mut(&hash)
                 .with_context(|| format!("torrent {hash} is not opened"))?;
             entry.full_video_ids.remove(&file_id);
             let only_files = compute_only_files_set(&entry.files, &entry.full_video_ids);
-            let token = entry.full_download_tasks.remove(&file_id);
-            (entry.handle.clone(), only_files, token)
+            let task = entry.full_download_tasks.remove(&file_id);
+            (entry.handle.clone(), only_files, task)
         };
 
-        if let Some(token) = cancelled_token {
-            token.cancel();
+        if let Some(active) = cancelled_task {
+            active.cancel.cancel();
+            let full_id = Self::full_download_task_id(&hash, file_id);
+            let mut tasks = self.task_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                tasks.get(&full_id),
+                Some(TaskKindHandle::FullDownload { run_id, .. }) if *run_id == active.run_id
+            ) {
+                tasks.remove(&full_id);
+            }
         }
-        let full_id = Self::full_download_task_id(&hash, file_id);
-        self.task_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&full_id);
 
         self.session
             .update_only_files(&handle, &only_files)
@@ -1825,6 +1858,7 @@ impl TorrentEngine {
             TaskKindHandle::FullDownload {
                 info_hash,
                 file_id,
+                run_id,
                 cancel,
             } => {
                 cancel.cancel();
@@ -1832,7 +1866,13 @@ impl TorrentEngine {
                     let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = guard.get_mut(&info_hash) {
                         entry.full_video_ids.remove(&file_id);
-                        entry.full_download_tasks.remove(&file_id);
+                        if entry
+                            .full_download_tasks
+                            .get(&file_id)
+                            .is_some_and(|active| active.run_id == run_id)
+                        {
+                            entry.full_download_tasks.remove(&file_id);
+                        }
                     }
                 }
                 let session = self.session.clone();
@@ -1871,8 +1911,8 @@ impl TorrentEngine {
             let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             let mut tokens = Vec::new();
             if let Some(mut entry) = guard.remove(&hash) {
-                for (_, token) in entry.full_download_tasks.drain() {
-                    tokens.push(token);
+                for (_, active) in entry.full_download_tasks.drain() {
+                    tokens.push(active.cancel);
                 }
             }
             let mut tasks = self.task_tokens.lock().unwrap_or_else(|e| e.into_inner());
@@ -1923,14 +1963,19 @@ impl TorrentEngine {
         hash: &str,
         file_id: usize,
         was_in_full_ids: bool,
-        inserted_task: bool,
+        inserted_run_id: Option<Uuid>,
     ) -> Option<HashSet<usize>> {
         let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
         guard.get_mut(hash).map(|entry| {
             if !was_in_full_ids {
                 entry.full_video_ids.remove(&file_id);
             }
-            if inserted_task {
+            if let Some(run_id) = inserted_run_id
+                && entry
+                    .full_download_tasks
+                    .get(&file_id)
+                    .is_some_and(|active| active.run_id == run_id)
+            {
                 entry.full_download_tasks.remove(&file_id);
             }
             compute_only_files_set(&entry.files, &entry.full_video_ids)
@@ -2193,6 +2238,56 @@ async fn execute_chunk_download_task(ctx: ChunkTaskContext) -> anyhow::Result<Ch
             }
             Err(err)
         }
+    }
+}
+
+fn is_complete_file_on_disk(output_folder: &Path, file_info: &TorrentFileInfo) -> bool {
+    let candidate = output_folder.join(&file_info.relative_path);
+    candidate.is_file()
+        && std::fs::metadata(&candidate)
+            .map(|m| m.len() == file_info.size_bytes)
+            .unwrap_or(false)
+}
+
+fn verify_finalized_videos_on_disk(
+    store: &ProjectStore,
+    hash: &str,
+    output_folder: &Path,
+    files: &[TorrentFileInfo],
+) -> HashSet<usize> {
+    let Ok(mut state) = store.load_torrent_state(hash) else {
+        return HashSet::new();
+    };
+    let mut verified = HashSet::new();
+    let mut dirty = false;
+    for video in &mut state.videos {
+        if !video.is_fully_downloaded {
+            continue;
+        }
+        let valid = files
+            .iter()
+            .find(|f| f.file_id == video.file_id)
+            .is_some_and(|fi| is_complete_file_on_disk(output_folder, fi));
+        if valid {
+            verified.insert(video.file_id);
+        } else {
+            video.is_fully_downloaded = false;
+            dirty = true;
+        }
+    }
+    if dirty {
+        let _ = store.save_torrent_state(&state);
+    }
+    verified
+}
+
+fn clear_finalized_video_in_store(store: &ProjectStore, hash: &str, file_id: usize) {
+    if let Ok(mut state) = store.load_torrent_state(hash)
+        && let Some(video) = state.videos.iter_mut().find(|v| v.file_id == file_id)
+        && video.is_fully_downloaded
+    {
+        video.is_fully_downloaded = false;
+        let _ = store.save_torrent_state(&state);
     }
 }
 
@@ -3387,18 +3482,23 @@ mod tests {
         let video_id = opened.video_files()[0].file_id;
         let sub_id = opened.subtitle_files()[0].file_id;
 
+        let run_id = Uuid::new_v4();
         {
             let mut guard = engine.torrents.lock().unwrap();
             let entry = guard.get_mut(&opened.info_hash).unwrap();
             entry.full_video_ids.insert(video_id);
-            entry
-                .full_download_tasks
-                .insert(video_id, CancellationToken::new());
+            entry.full_download_tasks.insert(
+                video_id,
+                ActiveFullDownload {
+                    run_id,
+                    cancel: CancellationToken::new(),
+                },
+            );
         }
         assert!(engine.is_full_download_active(&opened.info_hash, video_id));
 
         let restored = engine
-            .rollback_full_download_state(&opened.info_hash, video_id, false, true)
+            .rollback_full_download_state(&opened.info_hash, video_id, false, Some(run_id))
             .unwrap();
         assert_eq!(restored, HashSet::from([sub_id]));
         assert!(!engine.is_full_download_active(&opened.info_hash, video_id));
@@ -3578,5 +3678,209 @@ mod tests {
         tracker_cancel.cancel();
         engine.shutdown().await;
         seeder.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reopened_finalized_video_resolves_local_file_path_and_clears_if_deleted_from_disk() {
+        let dir = TempDir::new().unwrap();
+        let seed_dir = dir.path().join("seed_restart");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        let src_mkv = seed_dir.join("movie.mkv");
+        generate_test_mkv(&src_mkv, 4).unwrap();
+        let original_mkv_bytes = std::fs::read(&src_mkv).unwrap();
+        std::fs::write(
+            seed_dir.join("movie.srt"),
+            b"1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .unwrap();
+
+        let (seeder, torrent_path, _magnet, tracker_cancel) =
+            start_local_seeder(&dir.path().join("seeder"), &seed_dir).await;
+
+        let app_data = dir.path().join("app_data");
+        let store = Arc::new(ProjectStore::with_root(app_data.clone()).unwrap());
+        let engine = TorrentEngine::new_with_options(
+            store.clone(),
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut events = engine.subscribe_events();
+        let opened = engine.open_torrent_file(&torrent_path).await.unwrap();
+        let video_id = opened.video_files()[0].file_id;
+        let sub_id = opened.subtitle_files()[0].file_id;
+
+        engine
+            .start_full_download(&opened.info_hash, video_id)
+            .await
+            .unwrap();
+
+        let full_local_path = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .expect("timed out waiting for FullDownloadCompleted")
+                .expect("event channel closed");
+            match ev {
+                EngineEvent::FullDownloadCompleted {
+                    file_id,
+                    local_path,
+                    ..
+                } if file_id == video_id => break local_path,
+                EngineEvent::TaskFailed { error, .. } => {
+                    panic!("unexpected failure during full download: {error}");
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(std::fs::read(&full_local_path).unwrap(), original_mkv_bytes);
+
+        engine.close_torrent(&opened.info_hash).await.unwrap();
+        tracker_cancel.cancel();
+        engine.shutdown().await;
+        seeder.stop().await;
+
+        // Reopen in a fresh TorrentEngine (no seeder, subtitles-only `only_files` by default).
+        let store2 = Arc::new(ProjectStore::with_root(app_data.clone()).unwrap());
+        let engine2 = TorrentEngine::new_with_options(
+            store2.clone(),
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reopened = engine2.open_torrent_file(&torrent_path).await.unwrap();
+        assert_eq!(
+            engine2.selected_file_ids(&reopened.info_hash),
+            Some(HashSet::from([sub_id]))
+        );
+        assert_eq!(
+            engine2.local_file_path(&reopened.info_hash, video_id),
+            Some(full_local_path.clone())
+        );
+        let persisted_ok = store2.load_torrent_state(&reopened.info_hash).unwrap();
+        assert!(
+            persisted_ok
+                .videos
+                .iter()
+                .find(|v| v.file_id == video_id)
+                .unwrap()
+                .is_fully_downloaded
+        );
+        engine2.shutdown().await;
+
+        // Delete the finalized video file from disk and reopen in a third engine:
+        // `local_file_path()` must return None and `is_fully_downloaded` must be cleared.
+        std::fs::remove_file(&full_local_path).unwrap();
+        let store3 = Arc::new(ProjectStore::with_root(app_data).unwrap());
+        let engine3 = TorrentEngine::new_with_options(
+            store3.clone(),
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reopened_missing = engine3.open_torrent_file(&torrent_path).await.unwrap();
+        assert!(
+            engine3
+                .local_file_path(&reopened_missing.info_hash, video_id)
+                .is_none()
+        );
+        let persisted_cleared = store3
+            .load_torrent_state(&reopened_missing.info_hash)
+            .unwrap();
+        assert!(
+            !persisted_cleared
+                .videos
+                .iter()
+                .find(|v| v.file_id == video_id)
+                .unwrap()
+                .is_fully_downloaded
+        );
+        engine3.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rapid_stop_then_start_full_download_preserves_new_task_token() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src_media");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("movie.mkv"), vec![0x1A; 32 * 1024]).unwrap();
+        std::fs::write(
+            src_dir.join("movie.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+        let created = librqbit::create_torrent(
+            &src_dir,
+            librqbit::CreateTorrentOptions {
+                name: Some("rapid_restart_pack"),
+                trackers: vec![],
+                piece_length: Some(16 * 1024),
+            },
+            &spawner,
+        )
+        .await
+        .unwrap();
+        let torrent_path = dir.path().join("rapid.torrent");
+        std::fs::write(&torrent_path, created.as_bytes().unwrap()).unwrap();
+
+        let store = Arc::new(ProjectStore::with_root(dir.path().join("app_data")).unwrap());
+        let engine = TorrentEngine::new_with_options(
+            store,
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let opened = engine.open_torrent_file(&torrent_path).await.unwrap();
+        let video_id = opened.video_files()[0].file_id;
+        let task_id = TorrentEngine::full_download_task_id(&opened.info_hash, video_id);
+
+        engine
+            .start_full_download(&opened.info_hash, video_id)
+            .await
+            .unwrap();
+        engine
+            .stop_full_download(&opened.info_hash, video_id)
+            .await
+            .unwrap();
+        engine
+            .start_full_download(&opened.info_hash, video_id)
+            .await
+            .unwrap();
+
+        // Allow the cancelled first monitor task to unwind completely.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(engine.is_full_download_active(&opened.info_hash, video_id));
+        assert!(
+            engine
+                .task_tokens
+                .lock()
+                .unwrap()
+                .contains_key(&task_id)
+        );
+
+        engine.stop_full_download(&opened.info_hash, video_id).await.unwrap();
+        engine.shutdown().await;
     }
 }

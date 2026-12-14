@@ -178,13 +178,12 @@ impl ProjectStore {
         let mut removed = 0;
         for entry in entries {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".tmp.mkv") {
-                        fs::remove_file(entry.path())?;
-                        removed += 1;
-                    }
-                }
+            if entry.file_type()?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".tmp.mkv")
+            {
+                fs::remove_file(entry.path())?;
+                removed += 1;
             }
         }
         Ok(removed)
@@ -269,6 +268,7 @@ fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), 
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(&json)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
