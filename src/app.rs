@@ -1,18 +1,23 @@
+use crate::clip_exporter::{self, ExportRequest};
 use crate::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
 use crate::model::{
-    ActiveDownloadTask, AppSettings, DownloadKind, DownloadStatus, TorrentEntry, TorrentSource,
-    TorrentState, VideoFileState, VideoProbe,
+    ActiveDownloadTask, AppSettings, ClipRecord, DownloadKind, DownloadStatus, TorrentEntry,
+    TorrentSource, TorrentState, VideoFileState, VideoProbe,
 };
 use crate::project_store::ProjectStore;
 use crate::subtitle_index::{self, SubtitleCue};
-use crate::torrent_engine::{EngineEvent, OpenedTorrent, TorrentEngine};
-use crate::ui::{self, SettingsDraft};
+use crate::torrent_engine::{ChunkDownloadRequest, EngineEvent, OpenedTorrent, TorrentEngine};
+use crate::ui::{
+    self, SettingsDraft,
+    player_view::{MarkerTarget, PlayerUiState},
+};
 use chrono::Utc;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use uuid::Uuid;
 
 pub const FULL_DOWNLOAD_SEGMENT_ID: &str = "__full_video__";
 
@@ -73,10 +78,25 @@ enum AppAsyncEvent {
         file_id: usize,
         probe: VideoProbe,
     },
+    ProbeFailed {
+        info_hash: String,
+        file_id: usize,
+        error: String,
+    },
     SubtitlesLoaded {
         info_hash: String,
         subtitle_file_id: usize,
         cues: Vec<SubtitleCue>,
+    },
+    ExportProgress {
+        clip_id: String,
+        progress: f32,
+    },
+    ExportFinished {
+        info_hash: String,
+        file_id: usize,
+        clip_id: String,
+        result: Result<PathBuf, String>,
     },
     FullDownloadError {
         task_id: String,
@@ -111,7 +131,13 @@ pub struct TorrNReelApp {
     pub player_audio_track: usize,
     pub active_subtitles: Vec<SubtitleCue>,
     pub active_subtitle_file_id: Option<usize>,
+    pub loading_subtitle_file_id: Option<usize>,
     pub probing_video_id: Option<usize>,
+    pub probe_error: Option<String>,
+    pub player_ui: PlayerUiState,
+    pub pending_open_target_ms: Option<(String, u64)>,
+    pub pending_segment_deletes: Vec<PathBuf>,
+    pub exporting_clips: HashMap<String, f32>,
     pub banner_error: Option<String>,
     pub settings_open: bool,
     pub settings: AppSettings,
@@ -171,7 +197,13 @@ impl TorrNReelApp {
             player_audio_track: 0,
             active_subtitles: Vec::new(),
             active_subtitle_file_id: None,
+            loading_subtitle_file_id: None,
             probing_video_id: None,
+            probe_error: None,
+            player_ui: PlayerUiState::default(),
+            pending_open_target_ms: None,
+            pending_segment_deletes: Vec::new(),
+            exporting_clips: HashMap::new(),
             banner_error: None,
             settings_open: false,
             settings,
@@ -380,12 +412,17 @@ impl TorrNReelApp {
         self.active_segment_id = None;
         self.user_switched_manually = false;
         self.pending_single_open_task = None;
+        self.pending_open_target_ms = None;
         self.active_subtitles.clear();
         self.active_subtitle_file_id = None;
+        self.loading_subtitle_file_id = None;
         self.probing_video_id = None;
+        self.probe_error = None;
+        self.player_ui.reset_for_video();
         self.texture = None;
         self.player_playing = false;
         self.player_position_ms = 0;
+        self.cleanup_pending_deletes();
 
         if let Ok(library) = self.store.load_library() {
             self.cache_bytes_by_hash = compute_library_cache_sizes(&self.store, &library);
@@ -412,10 +449,15 @@ impl TorrNReelApp {
                 self.active_video_id = None;
                 self.active_segment_id = None;
                 self.pending_single_open_task = None;
+                self.pending_open_target_ms = None;
                 self.active_subtitles.clear();
                 self.active_subtitle_file_id = None;
+                self.loading_subtitle_file_id = None;
                 self.probing_video_id = None;
+                self.probe_error = None;
+                self.player_ui.reset_for_video();
                 self.texture = None;
+                self.cleanup_pending_deletes();
                 self.screen = Screen::Files;
             }
             Screen::Library | Screen::Player => {
@@ -434,15 +476,24 @@ impl TorrNReelApp {
         self.active_segment_id = None;
         self.user_switched_manually = false;
         self.pending_single_open_task = None;
+        self.pending_open_target_ms = None;
         self.texture = None;
         self.player_playing = false;
         self.player_position_ms = 0;
         self.player_audio_track = 0;
         self.active_subtitles.clear();
         self.active_subtitle_file_id = None;
+        self.loading_subtitle_file_id = None;
+        self.probe_error = None;
+        self.player_ui.reset_for_video();
         self.screen = Screen::Player;
 
-        let (need_probe, sub_file_id, fps, existing_local) = {
+        let _ = self.player.send(PlayerCommand::SetAudioTrack(0));
+        let _ = self
+            .player
+            .send(PlayerCommand::SetVolume(self.player_volume));
+
+        let (need_probe, sub_file_id, fps, duration_ms, existing_local) = {
             let v_state = self
                 .torrent_state
                 .as_ref()
@@ -451,28 +502,45 @@ impl TorrNReelApp {
             let fps = v_state
                 .and_then(|v| v.probe.as_ref())
                 .map_or(0.0, |p| p.fps);
+            let duration_ms = v_state
+                .and_then(|v| v.probe.as_ref())
+                .map_or(0, |p| p.duration_ms);
             let sub_id = v_state.and_then(|v| v.selected_subtitle_file_id);
 
             let local_full = self
                 .engine
                 .local_file_path(&opened.info_hash, file_id)
-                .map(|p| (FULL_DOWNLOAD_SEGMENT_ID.to_string(), p, 0u64));
+                .map(|p| (FULL_DOWNLOAD_SEGMENT_ID.to_string(), p, 0u64, duration_ms));
             let first_segment = v_state.and_then(|v| {
                 let seg_dir = self.store.segments_dir(&opened.info_hash);
                 v.segments.iter().find_map(|seg| {
                     let path = seg_dir.join(&seg.file_name);
                     path.is_file()
-                        .then(|| (seg.id.clone(), path, seg.start_ms))
+                        .then(|| (seg.id.clone(), path, seg.start_ms, seg.end_ms))
                 })
             });
 
-            (need_probe, sub_id, fps, local_full.or(first_segment))
+            (
+                need_probe,
+                sub_id,
+                fps,
+                duration_ms,
+                local_full.or(first_segment),
+            )
         };
 
-        if let Some((seg_id, path, start_ms)) = existing_local {
+        if let Some((seg_id, path, start_ms, end_ms)) = existing_local {
             let track_seg_id = (seg_id != FULL_DOWNLOAD_SEGMENT_ID).then(|| seg_id.clone());
             self.engine
                 .set_currently_open_segment(&opened.info_hash, file_id, track_seg_id);
+            if seg_id == FULL_DOWNLOAD_SEGMENT_ID {
+                if duration_ms > 0 {
+                    self.player_ui
+                        .init_markers_if_unset(0, 30_000.min(duration_ms));
+                }
+            } else {
+                self.player_ui.init_markers_if_unset(start_ms, end_ms);
+            }
             self.active_segment_id = Some(seg_id);
             let _ = self.player.send(PlayerCommand::LoadSegment {
                 path,
@@ -494,8 +562,23 @@ impl TorrNReelApp {
         }
     }
 
+    /// Retries probing video metadata for the currently open video.
+    pub fn retry_probe_active_video(&mut self) {
+        if self.probing_video_id.is_some() {
+            return;
+        }
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return;
+        };
+        self.probe_error = None;
+        self.banner_error = None;
+        let hash = opened.info_hash.clone();
+        self.spawn_probe_video(hash, file_id);
+    }
+
     fn spawn_probe_video(&mut self, info_hash: String, file_id: usize) {
         self.probing_video_id = Some(file_id);
+        self.probe_error = None;
         let engine = Arc::clone(&self.engine);
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
@@ -510,16 +593,19 @@ impl TorrNReelApp {
                     });
                 }
                 Err(err) => {
-                    let _ = ui_tx.send(AppAsyncEvent::Error(format!(
-                        "Failed to probe video metadata: {err:#}"
-                    )));
+                    let _ = ui_tx.send(AppAsyncEvent::ProbeFailed {
+                        info_hash,
+                        file_id,
+                        error: format!("Failed to probe video metadata: {err:#}"),
+                    });
                 }
             }
             repaint();
         });
     }
 
-    fn spawn_load_subtitles(&self, info_hash: String, subtitle_file_id: usize) {
+    fn spawn_load_subtitles(&mut self, info_hash: String, subtitle_file_id: usize) {
+        self.loading_subtitle_file_id = Some(subtitle_file_id);
         let engine = Arc::clone(&self.engine);
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
@@ -610,6 +696,614 @@ impl TorrNReelApp {
         });
     }
 
+    /// Selects a subtitle file for the active video, persists it, and loads its cues.
+    pub fn select_subtitle_file(&mut self, subtitle_file_id: Option<usize>) {
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return;
+        };
+        let hash = opened.info_hash.clone();
+        if let Some(v) = self.active_video_state_mut() {
+            v.selected_subtitle_file_id = subtitle_file_id;
+        }
+        self.active_subtitle_file_id = subtitle_file_id;
+        self.active_subtitles.clear();
+        self.player_ui.checked_cue_indices.clear();
+
+        let store = Arc::clone(&self.store);
+        let hash_for_save = hash.clone();
+        self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let mut state = store.load_torrent_state(&hash_for_save)?;
+                if let Some(v) = state.videos.iter_mut().find(|v| v.file_id == file_id) {
+                    v.selected_subtitle_file_id = subtitle_file_id;
+                    store.save_torrent_state(&state)?;
+                }
+                Ok(())
+            })
+            .await;
+        });
+
+        if let Some(sub_id) = subtitle_file_id {
+            self.spawn_load_subtitles(hash, sub_id);
+        }
+    }
+
+    /// Starts a parallel chunk download for the currently active video.
+    pub fn spawn_chunk_download_for_active_video(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+        open_when_ready: bool,
+        jump_target_ms: Option<u64>,
+        label: String,
+    ) {
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return;
+        };
+        if end_ms <= start_ms {
+            return;
+        }
+        let info_hash = opened.info_hash.clone();
+        let req = ChunkDownloadRequest {
+            info_hash: info_hash.clone(),
+            file_id,
+            start_ms,
+            end_ms,
+            open_when_ready,
+            label: label.clone(),
+        };
+
+        match self.engine.spawn_chunk_download(req) {
+            Ok(task_id) => {
+                self.active_downloads.push(ActiveDownloadTask {
+                    task_id: task_id.clone(),
+                    info_hash,
+                    file_id,
+                    label,
+                    kind: DownloadKind::Chunk {
+                        start_ms,
+                        end_ms,
+                        open_when_ready,
+                    },
+                    status: DownloadStatus::Running { progress: 0.0 },
+                });
+                if open_when_ready {
+                    self.user_switched_manually = false;
+                    self.pending_single_open_task = Some(task_id.clone());
+                    self.pending_open_target_ms = jump_target_ms.map(|t| (task_id, t));
+                }
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Failed to start chunk download: {err:#}"));
+            }
+        }
+    }
+
+    /// Cancels an active chunk or full download task.
+    pub fn cancel_download_task(&mut self, task_id: &str) {
+        if let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id)
+            && task_id == TorrentEngine::full_download_task_id(&opened.info_hash, file_id)
+        {
+            let hash = opened.info_hash.clone();
+            self.stop_full_download(&hash, file_id);
+            return;
+        }
+        self.engine.cancel_task(task_id);
+        self.active_downloads.retain(|t| t.task_id != task_id);
+        if self.pending_single_open_task.as_deref() == Some(task_id) {
+            self.pending_single_open_task = None;
+        }
+        if self
+            .pending_open_target_ms
+            .as_ref()
+            .is_some_and(|(id, _)| id == task_id)
+        {
+            self.pending_open_target_ms = None;
+        }
+    }
+
+    /// Jumps playhead to `target_ms` if covered locally, or fetches a window around `target_ms`.
+    pub fn jump_or_fetch_at(
+        &mut self,
+        info_hash: &str,
+        file_id: usize,
+        target_ms: u64,
+        open_when_ready: bool,
+    ) {
+        let Some(v_state) = self.active_video_state().cloned() else {
+            return;
+        };
+        let duration_ms = v_state.probe.as_ref().map_or(0, |p| p.duration_ms);
+        let fps = v_state.probe.as_ref().map_or(0.0, |p| p.fps);
+
+        if v_state.is_fully_downloaded
+            && let Some(local_path) = self.engine.local_file_path(info_hash, file_id)
+        {
+            if self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID) {
+                self.seek_global(target_ms);
+            } else {
+                self.switch_to_loaded_file(
+                    info_hash,
+                    file_id,
+                    FULL_DOWNLOAD_SEGMENT_ID.to_string(),
+                    local_path,
+                    0,
+                    fps,
+                    target_ms,
+                    true,
+                );
+            }
+            return;
+        }
+
+        if let Some(seg) = crate::chunk_cache::find_covering_segment(&v_state.segments, target_ms)
+        {
+            let seg_path = self.store.segments_dir(info_hash).join(&seg.file_name);
+            if seg_path.is_file() {
+                if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
+                    self.seek_global(target_ms);
+                } else {
+                    self.switch_to_loaded_file(
+                        info_hash,
+                        file_id,
+                        seg.id.clone(),
+                        seg_path,
+                        seg.start_ms,
+                        fps,
+                        target_ms,
+                        true,
+                    );
+                    if self.player_ui.editing_clip_id.is_none() {
+                        self.player_ui
+                            .ensure_markers_within_or_reset(seg.start_ms, seg.end_ms);
+                    }
+                }
+                return;
+            }
+        }
+
+        if duration_ms == 0 {
+            self.banner_error = Some(
+                "Video duration is not probed yet. Wait for probing or click Retry.".to_string(),
+            );
+            return;
+        }
+
+        let (start_ms, end_ms) = crate::chunk_cache::compute_point_window(
+            target_ms,
+            duration_ms,
+            self.settings.initial_chunk_before_ms,
+            self.settings.initial_chunk_after_ms,
+        );
+        if end_ms > start_ms {
+            let label = format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms));
+            self.spawn_chunk_download_for_active_video(
+                start_ms,
+                end_ms,
+                open_when_ready,
+                Some(target_ms),
+                label,
+            );
+        }
+    }
+
+    /// Loads a saved clip into the editor and switches/downloads its covering segment.
+    pub fn open_saved_clip(&mut self, info_hash: &str, file_id: usize, clip: &ClipRecord) {
+        self.player_ui.editing_clip_id = Some(clip.id.clone());
+        self.player_ui.clip_title = clip.title.clone();
+        self.player_ui.clip_start_ms = clip.start_ms;
+        self.player_ui.clip_end_ms = clip.end_ms;
+
+        let track_count = self
+            .active_video_state()
+            .and_then(|v| v.probe.as_ref())
+            .map_or(0, |p| p.audio_tracks.len());
+        if track_count > 0 && clip.audio_stream_index < track_count {
+            self.set_player_audio_track(clip.audio_stream_index);
+        }
+
+        let Some(v_state) = self.active_video_state().cloned() else {
+            return;
+        };
+        let fps = v_state.probe.as_ref().map_or(0.0, |p| p.fps);
+
+        if v_state.is_fully_downloaded
+            && let Some(local_path) = self.engine.local_file_path(info_hash, file_id)
+        {
+            if self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID) {
+                self.seek_global(clip.start_ms);
+            } else {
+                self.switch_to_loaded_file(
+                    info_hash,
+                    file_id,
+                    FULL_DOWNLOAD_SEGMENT_ID.to_string(),
+                    local_path,
+                    0,
+                    fps,
+                    clip.start_ms,
+                    true,
+                );
+            }
+            return;
+        }
+
+        let seg_dir = self.store.segments_dir(info_hash);
+        let covering = v_state
+            .segments
+            .iter()
+            .find(|s| {
+                s.start_ms <= clip.start_ms
+                    && clip.end_ms <= s.end_ms
+                    && seg_dir.join(&s.file_name).is_file()
+            })
+            .or_else(|| {
+                crate::chunk_cache::find_covering_segment(&v_state.segments, clip.start_ms)
+                    .filter(|s| seg_dir.join(&s.file_name).is_file())
+            });
+
+        if let Some(seg) = covering {
+            let seg_path = seg_dir.join(&seg.file_name);
+            if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
+                self.seek_global(clip.start_ms);
+            } else {
+                self.switch_to_loaded_file(
+                    info_hash,
+                    file_id,
+                    seg.id.clone(),
+                    seg_path,
+                    seg.start_ms,
+                    fps,
+                    clip.start_ms,
+                    true,
+                );
+            }
+        } else {
+            let label = format!(
+                "{}–{}",
+                ui::format_ms(clip.start_ms),
+                ui::format_ms(clip.end_ms)
+            );
+            self.spawn_chunk_download_for_active_video(
+                clip.start_ms,
+                clip.end_ms,
+                true,
+                Some(clip.start_ms),
+                label,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn switch_to_loaded_file(
+        &mut self,
+        info_hash: &str,
+        file_id: usize,
+        segment_id: String,
+        path: PathBuf,
+        segment_start_ms: u64,
+        fps: f64,
+        jump_ms: u64,
+        is_user_switch: bool,
+    ) {
+        self.user_switched_manually = is_user_switch;
+        self.active_segment_id = Some(segment_id.clone());
+        let track_seg_id = (segment_id != FULL_DOWNLOAD_SEGMENT_ID).then_some(segment_id);
+        self.engine
+            .set_currently_open_segment(info_hash, file_id, track_seg_id);
+        let _ = self.player.send(PlayerCommand::LoadSegment {
+            path,
+            segment_start_ms,
+            fps,
+            initial_global_ms: Some(jump_ms),
+            auto_play: false,
+        });
+    }
+
+    /// Returns `(start_ms, end_ms)` of the currently open segment or full video.
+    pub fn active_segment_bounds(&self) -> Option<(u64, u64)> {
+        let seg_id = self.active_segment_id.as_deref()?;
+        let v_state = self.active_video_state()?;
+        if seg_id == FULL_DOWNLOAD_SEGMENT_ID {
+            let dur = v_state.probe.as_ref().map_or(0, |p| p.duration_ms);
+            return (dur > 0).then_some((0, dur));
+        }
+        v_state
+            .segments
+            .iter()
+            .find(|s| s.id == seg_id)
+            .map(|s| (s.start_ms, s.end_ms))
+    }
+
+    /// Toggles playback between Play and Pause.
+    pub fn toggle_play_pause(&mut self) {
+        if self.active_segment_id.is_none() {
+            return;
+        }
+        if self.player_playing {
+            let _ = self.player.send(PlayerCommand::Pause);
+        } else {
+            let _ = self.player.send(PlayerCommand::Play);
+        }
+    }
+
+    /// Updates player volume (`0.0..=1.0`).
+    pub fn set_player_volume(&mut self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.player_volume = clamped;
+        let _ = self.player.send(PlayerCommand::SetVolume(clamped));
+    }
+
+    /// Updates active audio track using the 0-based ordinal index into `probe.audio_tracks`.
+    pub fn set_player_audio_track(&mut self, ordinal: usize) {
+        self.player_audio_track = ordinal;
+        let _ = self.player.send(PlayerCommand::SetAudioTrack(ordinal));
+    }
+
+    /// Seeks playback to a global timestamp in milliseconds.
+    pub fn seek_global(&mut self, global_ms: u64) {
+        self.player_position_ms = global_ms;
+        let _ = self.player.send(PlayerCommand::SeekGlobal(global_ms));
+    }
+
+    /// Steps one frame forward (`+1`) or backward (`-1`) for the specified clip marker.
+    pub fn step_marker_frame(&mut self, target: MarkerTarget, target_ms: u64, delta_frames: i32) {
+        self.player_ui.pending_step_target = Some(target);
+        let _ = self.player.send(PlayerCommand::StepFrame {
+            target_ms,
+            delta_frames,
+        });
+    }
+
+    /// Creates or updates the active `ClipRecord` and persists `state.json` and `library.json`.
+    pub fn save_active_clip(&mut self) -> Option<String> {
+        let start_ms = self.player_ui.clip_start_ms;
+        let end_ms = self.player_ui.clip_end_ms;
+        if end_ms <= start_ms {
+            self.banner_error = Some("Clip End must be greater than Clip Start.".to_string());
+            return None;
+        }
+        let info_hash = self.opened_torrent.as_ref()?.info_hash.clone();
+        let file_id = self.active_video_id?;
+        let audio_stream_index = self.player_audio_track;
+        let trimmed_title = self.player_ui.clip_title.trim();
+        let title = if trimmed_title.is_empty() {
+            format!("Clip {}", ui::format_ms(start_ms))
+        } else {
+            trimmed_title.to_string()
+        };
+        let editing_id = self.player_ui.editing_clip_id.clone();
+
+        let (saved_id, updated_clips, total_clip_count) = {
+            let state = self.torrent_state.as_mut()?;
+            let video = state.videos.iter_mut().find(|v| v.file_id == file_id)?;
+
+            let clip_id = if let Some(existing_id) = editing_id
+                && let Some(existing) = video.clips.iter_mut().find(|c| c.id == existing_id)
+            {
+                let params_changed = existing.start_ms != start_ms
+                    || existing.end_ms != end_ms
+                    || existing.audio_stream_index != audio_stream_index;
+                existing.title = title.clone();
+                existing.start_ms = start_ms;
+                existing.end_ms = end_ms;
+                existing.audio_stream_index = audio_stream_index;
+                if params_changed {
+                    existing.exported_mp4_path = None;
+                }
+                existing.updated_at = Utc::now();
+                existing.id.clone()
+            } else {
+                let id = Uuid::new_v4().to_string();
+                video.clips.push(ClipRecord {
+                    id: id.clone(),
+                    title: title.clone(),
+                    start_ms,
+                    end_ms,
+                    audio_stream_index,
+                    exported_mp4_path: None,
+                    updated_at: Utc::now(),
+                });
+                id
+            };
+
+            video.clips.sort_by_key(|c| (c.start_ms, c.end_ms));
+            let clips_clone = video.clips.clone();
+            let total_clips: usize = state.videos.iter().map(|v| v.clips.len()).sum();
+            (clip_id, clips_clone, total_clips)
+        };
+
+        self.player_ui.editing_clip_id = Some(saved_id.clone());
+        self.player_ui.clip_title = title;
+        self.persist_video_clips(&info_hash, file_id, updated_clips, total_clip_count);
+        Some(saved_id)
+    }
+
+    /// Deletes a saved clip by `clip_id` and persists `state.json` and `library.json`.
+    pub fn delete_clip(&mut self, clip_id: &str) {
+        let Some(info_hash) = self.opened_torrent.as_ref().map(|t| t.info_hash.clone()) else {
+            return;
+        };
+        let Some(file_id) = self.active_video_id else {
+            return;
+        };
+
+        let (updated_clips, total_clip_count) = {
+            let Some(state) = self.torrent_state.as_mut() else {
+                return;
+            };
+            let Some(video) = state.videos.iter_mut().find(|v| v.file_id == file_id) else {
+                return;
+            };
+            video.clips.retain(|c| c.id != clip_id);
+            let clips_clone = video.clips.clone();
+            let total_clips: usize = state.videos.iter().map(|v| v.clips.len()).sum();
+            (clips_clone, total_clips)
+        };
+
+        if self.player_ui.editing_clip_id.as_deref() == Some(clip_id) {
+            self.player_ui.editing_clip_id = None;
+        }
+        self.exporting_clips.remove(clip_id);
+        self.persist_video_clips(&info_hash, file_id, updated_clips, total_clip_count);
+    }
+
+    /// Saves/updates the active clip and runs `clip_exporter::export_clip` in the background.
+    pub fn export_active_clip(&mut self) {
+        let Some(clip_id) = self.save_active_clip() else {
+            return;
+        };
+        if self.exporting_clips.contains_key(&clip_id) {
+            return;
+        }
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return;
+        };
+        let info_hash = opened.info_hash.clone();
+        let video_stem = opened
+            .files
+            .iter()
+            .find(|f| f.file_id == file_id)
+            .and_then(|f| f.relative_path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("video_{file_id}"));
+
+        let Some(v_state) = self.active_video_state().cloned() else {
+            return;
+        };
+        let Some(clip) = v_state.clips.iter().find(|c| c.id == clip_id).cloned() else {
+            return;
+        };
+
+        let covering_source = if v_state.is_fully_downloaded
+            && let Some(local_path) = self.engine.local_file_path(&info_hash, file_id)
+        {
+            Some((local_path, 0u64))
+        } else {
+            let seg_dir = self.store.segments_dir(&info_hash);
+            v_state.segments.iter().find_map(|seg| {
+                if seg.start_ms <= clip.start_ms && clip.end_ms <= seg.end_ms {
+                    let path = seg_dir.join(&seg.file_name);
+                    path.is_file().then_some((path, seg.start_ms))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some((source_path, segment_start_ms)) = covering_source else {
+            self.banner_error = Some(
+                "No downloaded segment covers the full Start–End range. Expand or download the range first."
+                    .to_string(),
+            );
+            return;
+        };
+
+        let out_name = ui::player_view::sanitize_clip_filename(
+            &video_stem,
+            clip.start_ms,
+            clip.end_ms,
+            &clip.title,
+        );
+        let output_path = self.store.clips_dir().join(out_name);
+
+        let req = ExportRequest {
+            source_path,
+            segment_start_ms,
+            clip_start_ms: clip.start_ms,
+            clip_end_ms: clip.end_ms,
+            audio_stream_index: clip.audio_stream_index,
+            output_path,
+        };
+
+        self.exporting_clips.insert(clip_id.clone(), 0.0);
+        let ui_tx = self.ui_tx.clone();
+        let repaint = self.repaint_trigger();
+
+        self.rt.spawn(async move {
+            let prog_tx = ui_tx.clone();
+            let prog_repaint = Arc::clone(&repaint);
+            let prog_clip_id = clip_id.clone();
+
+            let res = tokio::task::spawn_blocking(move || {
+                clip_exporter::export_clip(req, move |progress| {
+                    let _ = prog_tx.send(AppAsyncEvent::ExportProgress {
+                        clip_id: prog_clip_id.clone(),
+                        progress,
+                    });
+                    prog_repaint();
+                })
+            })
+            .await;
+
+            let mapped = match res {
+                Ok(Ok(path)) => Ok(path),
+                Ok(Err(err)) => Err(format!("{err:#}")),
+                Err(err) => Err(format!("Export worker panicked: {err}")),
+            };
+            let _ = ui_tx.send(AppAsyncEvent::ExportFinished {
+                info_hash,
+                file_id,
+                clip_id,
+                result: mapped,
+            });
+            repaint();
+        });
+    }
+
+    fn persist_video_clips(
+        &self,
+        info_hash: &str,
+        file_id: usize,
+        clips: Vec<ClipRecord>,
+        total_clip_count: usize,
+    ) {
+        let store = Arc::clone(&self.store);
+        let hash = info_hash.to_string();
+        let ui_tx = self.ui_tx.clone();
+        let repaint = self.repaint_trigger();
+
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let mut state = store.load_torrent_state(&hash)?;
+                if let Some(video) = state.videos.iter_mut().find(|v| v.file_id == file_id) {
+                    video.clips = clips;
+                    store.save_torrent_state(&state)?;
+                }
+                if let Some(mut entry) = store.find_torrent_by_hash(&hash)? {
+                    entry.clip_count = total_clip_count;
+                    store.upsert_torrent_entry(entry)?;
+                }
+                Ok(())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = ui_tx.send(AppAsyncEvent::Error(format!(
+                        "Failed to save clips: {err:#}"
+                    )));
+                    repaint();
+                }
+                Err(err) => {
+                    let _ = ui_tx.send(AppAsyncEvent::Error(format!(
+                        "Save clips task panicked: {err}"
+                    )));
+                    repaint();
+                }
+            }
+        });
+    }
+
+    fn cleanup_pending_deletes(&mut self) {
+        self.pending_segment_deletes
+            .retain(|path| match std::fs::remove_file(path) {
+                Ok(()) => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            });
+    }
+
     fn repaint_trigger(&self) -> Arc<dyn Fn() + Send + Sync> {
         let ctx = self.egui_ctx.clone();
         Arc::new(move || ctx.request_repaint())
@@ -673,6 +1367,19 @@ impl TorrNReelApp {
                 if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
                     self.pending_single_open_task = None;
                 }
+                let target_pos = if self
+                    .pending_open_target_ms
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &task_id)
+                {
+                    self.pending_open_target_ms.take().map(|(_, pos)| pos)
+                } else {
+                    None
+                };
+                if !outcome.pending_deletes.is_empty() {
+                    self.pending_segment_deletes
+                        .extend(outcome.pending_deletes.iter().cloned());
+                }
                 self.reload_opened_torrent_state(&info_hash);
 
                 if self
@@ -702,9 +1409,21 @@ impl TorrNReelApp {
                         let initial_pos = if outcome.currently_open_was_absorbed {
                             Some(self.player_position_ms)
                         } else {
-                            Some(outcome.segment.start_ms)
+                            Some(
+                                target_pos
+                                    .map(|t| t.clamp(outcome.segment.start_ms, outcome.segment.end_ms))
+                                    .unwrap_or(outcome.segment.start_ms),
+                            )
                         };
                         let auto_play = outcome.currently_open_was_absorbed && self.player_playing;
+
+                        if outcome.currently_open_was_absorbed {
+                            self.player_ui
+                                .init_markers_if_unset(outcome.segment.start_ms, outcome.segment.end_ms);
+                        } else if self.player_ui.editing_clip_id.is_none() {
+                            self.player_ui
+                                .ensure_markers_within_or_reset(outcome.segment.start_ms, outcome.segment.end_ms);
+                        }
 
                         self.active_segment_id = Some(outcome.segment.id.clone());
                         self.engine.set_currently_open_segment(
@@ -727,6 +1446,13 @@ impl TorrNReelApp {
                 if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
                     self.pending_single_open_task = None;
                 }
+                if self
+                    .pending_open_target_ms
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &task_id)
+                {
+                    self.pending_open_target_ms = None;
+                }
             }
             EngineEvent::TaskFailed {
                 task_id, error, ..
@@ -734,6 +1460,13 @@ impl TorrNReelApp {
                 self.active_downloads.retain(|t| t.task_id != task_id);
                 if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
                     self.pending_single_open_task = None;
+                }
+                if self
+                    .pending_open_target_ms
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &task_id)
+                {
+                    self.pending_open_target_ms = None;
                 }
                 self.banner_error = Some(error);
             }
@@ -752,10 +1485,14 @@ impl TorrNReelApp {
                     .is_some_and(|t| t.info_hash == info_hash)
                     && self.active_video_id == Some(file_id)
                 {
-                    let fps = self
+                    let (fps, duration_ms) = self
                         .active_video_state()
                         .and_then(|v| v.probe.as_ref())
-                        .map_or(0.0, |p| p.fps);
+                        .map_or((0.0, 0), |p| (p.fps, p.duration_ms));
+                    if duration_ms > 0 {
+                        self.player_ui
+                            .init_markers_if_unset(0, 30_000.min(duration_ms));
+                    }
                     let keep_pos = self.active_segment_id.as_ref().map(|_| self.player_position_ms);
                     let keep_playing = self.active_segment_id.is_some() && self.player_playing;
                     self.active_segment_id = Some(FULL_DOWNLOAD_SEGMENT_ID.to_string());
@@ -819,7 +1556,9 @@ impl TorrNReelApp {
             } => {
                 if self.probing_video_id == Some(file_id) {
                     self.probing_video_id = None;
+                    self.probe_error = None;
                 }
+                let duration_ms = probe.duration_ms;
                 if let Some(state) = self
                     .torrent_state
                     .as_mut()
@@ -828,12 +1567,40 @@ impl TorrNReelApp {
                 {
                     video.probe = Some(probe);
                 }
+                if self.active_video_id == Some(file_id)
+                    && self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID)
+                    && duration_ms > 0
+                {
+                    self.player_ui
+                        .init_markers_if_unset(0, 30_000.min(duration_ms));
+                }
+            }
+            AppAsyncEvent::ProbeFailed {
+                info_hash,
+                file_id,
+                error,
+            } => {
+                if self.probing_video_id == Some(file_id) {
+                    self.probing_video_id = None;
+                }
+                if self
+                    .opened_torrent
+                    .as_ref()
+                    .is_some_and(|t| t.info_hash == info_hash)
+                    && self.active_video_id == Some(file_id)
+                {
+                    self.probe_error = Some(error.clone());
+                }
+                self.banner_error = Some(error);
             }
             AppAsyncEvent::SubtitlesLoaded {
                 info_hash,
                 subtitle_file_id,
                 cues,
             } => {
+                if self.loading_subtitle_file_id == Some(subtitle_file_id) {
+                    self.loading_subtitle_file_id = None;
+                }
                 if self
                     .opened_torrent
                     .as_ref()
@@ -843,6 +1610,45 @@ impl TorrNReelApp {
                     self.active_subtitles = cues;
                 }
             }
+            AppAsyncEvent::ExportProgress { clip_id, progress } => {
+                if self.exporting_clips.contains_key(&clip_id) {
+                    self.exporting_clips.insert(clip_id, progress);
+                }
+            }
+            AppAsyncEvent::ExportFinished {
+                info_hash,
+                file_id,
+                clip_id,
+                result,
+            } => {
+                self.exporting_clips.remove(&clip_id);
+                match result {
+                    Ok(output_path) => {
+                        let updated_info = self
+                            .torrent_state
+                            .as_mut()
+                            .filter(|s| s.info_hash == info_hash)
+                            .and_then(|s| s.videos.iter_mut().find(|v| v.file_id == file_id))
+                            .map(|v| {
+                                if let Some(c) = v.clips.iter_mut().find(|c| c.id == clip_id) {
+                                    c.exported_mp4_path = Some(output_path);
+                                    c.updated_at = Utc::now();
+                                }
+                                v.clips.clone()
+                            });
+                        if let Some(clips) = updated_info {
+                            let total_clip_count = self
+                                .torrent_state
+                                .as_ref()
+                                .map_or(0, |s| s.videos.iter().map(|v| v.clips.len()).sum());
+                            self.persist_video_clips(&info_hash, file_id, clips, total_clip_count);
+                        }
+                    }
+                    Err(err) => {
+                        self.banner_error = Some(format!("Clip export failed: {err}"));
+                    }
+                }
+            }
             AppAsyncEvent::FullDownloadError { task_id, error } => {
                 self.active_downloads.retain(|t| t.task_id != task_id);
                 self.banner_error = Some(error);
@@ -850,6 +1656,7 @@ impl TorrNReelApp {
             AppAsyncEvent::Error(msg) => {
                 self.opening_torrent = None;
                 self.probing_video_id = None;
+                self.loading_subtitle_file_id = None;
                 self.banner_error = Some(msg);
             }
         }
@@ -883,18 +1690,24 @@ impl TorrNReelApp {
                     }
                 }
                 self.player_position_ms = global_ms;
+                self.cleanup_pending_deletes();
             }
             PlayerEvent::PositionUpdated(ms) => {
                 self.player_position_ms = ms;
+                self.cleanup_pending_deletes();
             }
             PlayerEvent::PlaybackStateChanged { playing } => {
                 self.player_playing = playing;
+                self.cleanup_pending_deletes();
             }
             PlayerEvent::StepFrameResult { landed_ms, .. } => {
                 self.player_position_ms = landed_ms;
+                let bounds = self.active_segment_bounds();
+                self.player_ui.apply_step_frame_result(landed_ms, bounds);
             }
             PlayerEvent::Error(msg) => {
                 self.banner_error = Some(msg);
+                self.cleanup_pending_deletes();
             }
         }
     }
@@ -910,58 +1723,6 @@ impl TorrNReelApp {
         if let Ok(state) = self.store.load_torrent_state(info_hash) {
             self.torrent_state = Some(state);
         }
-    }
-
-    fn render_player_placeholder(&mut self, ui: &mut egui::Ui) {
-        let video_name = self
-            .opened_torrent
-            .as_ref()
-            .and_then(|t| {
-                let id = self.active_video_id?;
-                t.files.iter().find(|f| f.file_id == id)
-            })
-            .map(|f| f.relative_path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Unknown video".to_string());
-
-        let mut go_back = false;
-        let mut open_settings = false;
-        ui.horizontal(|ui| {
-            if ui.button("← Back").clicked() {
-                go_back = true;
-            }
-            ui.heading(&video_name);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Settings").clicked() {
-                    open_settings = true;
-                }
-            });
-        });
-        if go_back {
-            self.back_from_player();
-            return;
-        }
-        if open_settings {
-            self.open_settings_modal();
-        }
-
-        ui.separator();
-        if let Some(probe) = self.active_video_state().and_then(|v| v.probe.as_ref()) {
-            ui.label(format!(
-                "Duration: {} | Resolution: {}x{} | FPS: {:.2} | Audio tracks: {}",
-                ui::format_ms(probe.duration_ms),
-                probe.width,
-                probe.height,
-                probe.fps,
-                probe.audio_tracks.len()
-            ));
-        } else if self.probing_video_id == self.active_video_id {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Probing video metadata...");
-            });
-        }
-        ui.add_space(12.0);
-        ui.label("Player workspace will be rendered here (Task 9).");
     }
 }
 
@@ -990,7 +1751,7 @@ impl eframe::App for TorrNReelApp {
         egui::CentralPanel::default().show(ui, |ui| match self.screen {
             Screen::Library => ui::library_view::show(ui, self),
             Screen::Files => ui::files_view::show(ui, self),
-            Screen::Player => self.render_player_placeholder(ui),
+            Screen::Player => ui::player_view::show(ui, self),
         });
 
         ui::show_settings_modal(&ctx, self);
@@ -998,6 +1759,7 @@ impl eframe::App for TorrNReelApp {
 
     fn on_exit(&mut self) {
         self.player.shutdown();
+        self.cleanup_pending_deletes();
     }
 }
 
