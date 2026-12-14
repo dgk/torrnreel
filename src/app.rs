@@ -197,6 +197,7 @@ enum AppAsyncEvent {
         file_id: usize,
         source: SubtitleSource,
         cues: Vec<SubtitleCue>,
+        segments_missing_subtitles: bool,
     },
     ExportProgress {
         clip_id: String,
@@ -242,6 +243,7 @@ pub struct TorrNReelApp {
     pub active_subtitles: Vec<SubtitleCue>,
     pub active_subtitle_source: Option<SubtitleSource>,
     pub loading_subtitle_source: Option<SubtitleSource>,
+    pub active_segments_missing_subtitles: bool,
     pub probing_video_id: Option<usize>,
     pub probe_error: Option<String>,
     pub player_ui: PlayerUiState,
@@ -309,6 +311,7 @@ impl TorrNReelApp {
             active_subtitles: Vec::new(),
             active_subtitle_source: None,
             loading_subtitle_source: None,
+            active_segments_missing_subtitles: false,
             probing_video_id: None,
             probe_error: None,
             player_ui: PlayerUiState::default(),
@@ -488,7 +491,7 @@ impl TorrNReelApp {
 
         self.rt.spawn(async move {
             await_pending_closes(pending_closes).await;
-            let _ = engine.close_torrent(&hash).await;
+            let _ = engine.remove_torrent_from_session(&hash).await;
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 store.remove_torrent(&hash, delete_cache)?;
                 let library = store.load_library()?;
@@ -536,6 +539,7 @@ impl TorrNReelApp {
         self.active_subtitles.clear();
         self.active_subtitle_source = None;
         self.loading_subtitle_source = None;
+        self.active_segments_missing_subtitles = false;
         self.probing_video_id = None;
         self.probe_error = None;
         self.player_ui.reset_for_video();
@@ -573,6 +577,7 @@ impl TorrNReelApp {
                 self.active_subtitles.clear();
                 self.active_subtitle_source = None;
                 self.loading_subtitle_source = None;
+                self.active_segments_missing_subtitles = false;
                 self.probing_video_id = None;
                 self.probe_error = None;
                 self.player_ui.reset_for_video();
@@ -604,6 +609,7 @@ impl TorrNReelApp {
         self.active_subtitles.clear();
         self.active_subtitle_source = None;
         self.loading_subtitle_source = None;
+        self.active_segments_missing_subtitles = false;
         self.probe_error = None;
         self.player_ui.reset_for_video();
         self.screen = Screen::Player;
@@ -769,6 +775,7 @@ impl TorrNReelApp {
                         file_id,
                         source,
                         cues,
+                        segments_missing_subtitles: false,
                     });
                 }
                 Err(err) => {
@@ -814,6 +821,7 @@ impl TorrNReelApp {
             self.loading_subtitle_source = None;
             self.active_subtitle_source = Some(source);
             self.active_subtitles.clear();
+            self.active_segments_missing_subtitles = false;
             return;
         }
 
@@ -822,11 +830,21 @@ impl TorrNReelApp {
         let repaint = self.repaint_trigger();
 
         self.rt.spawn(async move {
-            let cues = tokio::task::spawn_blocking(move || -> Vec<SubtitleCue> {
+            let (cues, segments_missing_subtitles) = tokio::task::spawn_blocking(move || -> (Vec<SubtitleCue>, bool) {
                 let mut all_cues = Vec::new();
+                let mut any_missing = false;
                 for (path, seg_start_ms) in extract_inputs {
-                    match chunk_cache::extract_embedded_subtitles(&path, seg_start_ms, track_ordinal) {
-                        Ok(chunk_cues) => all_cues.extend(chunk_cues),
+                    match chunk_cache::extract_embedded_subtitles_with_status(
+                        &path,
+                        seg_start_ms,
+                        track_ordinal,
+                    ) {
+                        Ok(res) => {
+                            if res.segment_missing_subtitles {
+                                any_missing = true;
+                            }
+                            all_cues.extend(res.cues);
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 path = %path.display(),
@@ -837,7 +855,7 @@ impl TorrNReelApp {
                         }
                     }
                 }
-                subtitle_index::merge_subtitle_cues(all_cues)
+                (subtitle_index::merge_subtitle_cues(all_cues), any_missing)
             })
             .await
             .unwrap_or_default();
@@ -847,9 +865,34 @@ impl TorrNReelApp {
                 file_id,
                 source,
                 cues,
+                segments_missing_subtitles,
             });
             repaint();
         });
+    }
+
+    /// Re-fetches downloaded segments for the active video so older cached blocks include subtitle streams.
+    pub fn refresh_segments_for_embedded_subtitles(&mut self) {
+        let Some(v) = self.active_video_state().cloned() else {
+            return;
+        };
+        if v.is_fully_downloaded || v.segments.is_empty() {
+            return;
+        }
+        for seg in v.segments {
+            let label = format!(
+                "{}–{} (refresh subs)",
+                ui::format_ms(seg.start_ms),
+                ui::format_ms(seg.end_ms)
+            );
+            self.spawn_chunk_download_for_active_video(
+                seg.start_ms,
+                seg.end_ms,
+                false,
+                None,
+                label,
+            );
+        }
     }
 
     fn refresh_embedded_subtitles_if_active(&mut self, info_hash: &str, file_id: usize) {
@@ -941,6 +984,7 @@ impl TorrNReelApp {
         self.active_subtitle_source = source;
         self.loading_subtitle_source = None;
         self.active_subtitles.clear();
+        self.active_segments_missing_subtitles = false;
         self.player_ui.checked_cue_indices.clear();
 
         self.persist_subtitle_selection(hash.clone(), file_id, ext_id, emb_idx);
@@ -1876,6 +1920,7 @@ impl TorrNReelApp {
                 file_id,
                 source,
                 cues,
+                segments_missing_subtitles,
             } => {
                 if self.loading_subtitle_source == Some(source) {
                     self.loading_subtitle_source = None;
@@ -1892,6 +1937,7 @@ impl TorrNReelApp {
                 ) {
                     self.active_subtitle_source = Some(source);
                     self.active_subtitles = cues;
+                    self.active_segments_missing_subtitles = segments_missing_subtitles;
                 }
             }
             AppAsyncEvent::ExportProgress { clip_id, progress } => {

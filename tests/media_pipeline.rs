@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use torrnreel::chunk_cache::{
-    ChunkCacheError, extract_embedded_subtitles, fetch_range_to_mkv, is_range_covered,
-    local_to_global_ms, probe_video, reconcile_and_rebuild_segments,
+    ChunkCacheError, extract_embedded_subtitles, extract_embedded_subtitles_with_status,
+    fetch_range_to_mkv, is_range_covered, local_to_global_ms, probe_video,
+    reconcile_and_rebuild_segments,
 };
 use torrnreel::clip_exporter::{ExportRequest, export_clip};
 use torrnreel::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
@@ -1808,6 +1809,59 @@ fn probe_and_remux_preserve_and_extract_embedded_subtitles() {
     assert!(
         seg_eng.iter().any(|c| c.text == "Second line" && c.start_ms.abs_diff(2_300) <= 50),
         "expected stripped eng cue 'Second line' around 2300ms, got {seg_eng:?}"
+    );
+
+    // Legacy segment without subtitle streams must report `segment_missing_subtitles`
+    // and be replaced when reconciled with a segment carrying subtitles for the exact same span.
+    let seg_dir = tmp.path().join("legacy_segs");
+    std::fs::create_dir_all(&seg_dir).unwrap();
+    let base_str = base_path.to_string_lossy().into_owned();
+    let legacy_path = seg_dir.join("file_0_legacy.mkv");
+    let (leg_start, leg_end) =
+        fetch_range_to_mkv(&base_str, &legacy_path, 2_000, 5_000, &cancel, |_| {}).unwrap();
+    assert_eq!((leg_start, leg_end), (seg_start_ms, _seg_end_ms));
+
+    let status_missing = extract_embedded_subtitles_with_status(&legacy_path, leg_start, 0).unwrap();
+    assert!(status_missing.segment_missing_subtitles);
+    assert!(status_missing.cues.is_empty());
+
+    let mut video = VideoFileState {
+        file_id: 0,
+        relative_path: PathBuf::from("with_subs.mkv"),
+        size_bytes: 0,
+        probe: Some(probe),
+        selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: Some(0),
+        is_fully_downloaded: false,
+        segments: vec![torrnreel::model::SegmentRecord {
+            id: "legacy-id".into(),
+            start_ms: leg_start,
+            end_ms: leg_end,
+            file_name: "file_0_legacy.mkv".into(),
+        }],
+        clips: vec![],
+    };
+
+    let outcome = reconcile_and_rebuild_segments(
+        &mut video,
+        &seg_dir,
+        &src_str,
+        seg_start_ms,
+        _seg_end_ms,
+        &seg_path,
+        Some("legacy-id"),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(video.segments.len(), 1);
+    let refreshed_path = seg_dir.join(&outcome.segment.file_name);
+    let refreshed = extract_embedded_subtitles_with_status(&refreshed_path, outcome.segment.start_ms, 0).unwrap();
+    assert!(!refreshed.segment_missing_subtitles);
+    assert!(
+        refreshed.cues.iter().any(|c| c.text == "Вторая реплика"),
+        "expected legacy segment replacement to carry embedded subtitles, got {:?}",
+        refreshed.cues
     );
 }
 

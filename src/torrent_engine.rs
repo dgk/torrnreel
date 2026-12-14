@@ -13,11 +13,13 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::{DhtPersistenceConfig, Id20};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, Magnet,
-    ManagedTorrent, Session, SessionOptions, TorrentStatsState, torrent_from_bytes,
+    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    torrent_from_bytes,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::SeekFrom;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -944,8 +946,10 @@ impl TorrentEngine {
             dht,
             disable_local_service_discovery: options.disable_lsd,
             disable_trackers: options.disable_trackers,
-            fastresume: false,
-            persistence: None,
+            fastresume: true,
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(store.root().join("librqbit_session")),
+            }),
             ..Default::default()
         };
 
@@ -1179,6 +1183,9 @@ impl TorrentEngine {
             .as_id20()
             .context("magnet link does not contain a BitTorrent v1 info_hash")?;
         let hash = id20.as_string().to_ascii_lowercase();
+        let source = TorrentSource::Magnet {
+            uri: trimmed.to_string(),
+        };
 
         let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
         let _op_guard = op_lock.lock().await;
@@ -1189,14 +1196,18 @@ impl TorrentEngine {
 
         if let Some(existing) = self.session.get(TorrentIdOrHash::Hash(id20)) {
             return self
-                .register_existing_handle(
-                    &hash,
-                    existing,
-                    TorrentSource::Magnet {
-                        uri: trimmed.to_string(),
-                    },
-                )
+                .register_existing_handle(&hash, existing, source)
                 .await;
+        }
+
+        let stored_torrent = self.store.torrent_dir(&hash).join("source.torrent");
+        if stored_torrent.is_file()
+            && let Ok(cached_bytes) = tokio::fs::read(&stored_torrent).await
+            && let Ok(opened) = self
+                .add_torrent_bytes_and_register(&hash, id20, cached_bytes, source.clone(), None)
+                .await
+        {
+            return Ok(opened);
         }
 
         let data_dir_str = self.ensure_data_dir_str(&hash)?;
@@ -1209,7 +1220,7 @@ impl TorrentEngine {
                     list_only: true,
                     paused: false,
                     only_files: Some(Vec::new()),
-                    output_folder: Some(data_dir_str.clone()),
+                    output_folder: Some(data_dir_str),
                     disable_trackers: self.options.disable_trackers,
                     ..Default::default()
                 }),
@@ -1223,26 +1234,47 @@ impl TorrentEngine {
             AddTorrentResponse::AlreadyManaged(_, handle)
             | AddTorrentResponse::Added(_, handle) => {
                 return self
-                    .register_existing_handle(
-                        &hash,
-                        handle,
-                        TorrentSource::Magnet {
-                            uri: trimmed.to_string(),
-                        },
-                    )
+                    .register_existing_handle(&hash, handle, source)
                     .await;
             }
         };
 
-        let files = classify_meta_files(&list_only.info);
+        let raw_bytes = list_only.torrent_bytes.to_vec();
+        if let Err(err) = self.store.save_torrent_bytes(&hash, &raw_bytes) {
+            warn!(info_hash = %hash, "failed caching magnet torrent metadata: {err}");
+        }
+        let initial_peers = (!list_only.seen_peers.is_empty()).then_some(list_only.seen_peers);
+
+        self.add_torrent_bytes_and_register(&hash, id20, raw_bytes, source, initial_peers)
+            .await
+    }
+
+    async fn add_torrent_bytes_and_register(
+        &self,
+        hash: &str,
+        id20: Id20,
+        raw_bytes: Vec<u8>,
+        source: TorrentSource,
+        initial_peers: Option<Vec<SocketAddr>>,
+    ) -> anyhow::Result<OpenedTorrent> {
+        if let Some(existing) = self.session.get(TorrentIdOrHash::Hash(id20)) {
+            return self.register_existing_handle(hash, existing, source).await;
+        }
+
+        let files = {
+            let parsed = torrent_from_bytes(&raw_bytes)
+                .with_context(|| format!("failed to parse cached torrent bytes for {hash}"))?;
+            let validated_info = parsed.info.data.validate()?;
+            classify_meta_files(&validated_info)
+        };
         let initial_only_files: Vec<usize> =
             compute_only_files_set(&files, &HashSet::new()).into_iter().collect();
-        let initial_peers = (!list_only.seen_peers.is_empty()).then_some(list_only.seen_peers);
+        let data_dir_str = self.ensure_data_dir_str(hash)?;
 
         let add_resp = self
             .session
             .add_torrent(
-                AddTorrent::TorrentFileBytes(list_only.torrent_bytes),
+                AddTorrent::from_bytes(raw_bytes),
                 Some(AddTorrentOptions {
                     paused: false,
                     overwrite: true,
@@ -1254,20 +1286,13 @@ impl TorrentEngine {
                 }),
             )
             .await
-            .context("failed to add resolved magnet torrent to session")?;
+            .context("failed to add torrent bytes to session")?;
 
         let handle = add_resp
             .into_handle()
-            .context("unexpected list-only response when adding resolved magnet")?;
+            .context("unexpected list-only response when adding torrent bytes")?;
 
-        self.register_existing_handle(
-            &hash,
-            handle,
-            TorrentSource::Magnet {
-                uri: trimmed.to_string(),
-            },
-        )
-        .await
+        self.register_existing_handle(hash, handle, source).await
     }
 
     /// Opens a `.torrent` file, copies it into `ProjectStore`, and enables only subtitle files by default.
@@ -1275,11 +1300,11 @@ impl TorrentEngine {
         let raw_bytes = tokio::fs::read(path)
             .await
             .with_context(|| format!("failed to read torrent file: {}", path.display()))?;
-        let (id20, files) = {
+        let id20 = {
             let parsed = torrent_from_bytes(&raw_bytes)
                 .with_context(|| format!("failed to parse torrent file: {}", path.display()))?;
-            let validated_info = parsed.info.data.validate()?;
-            (parsed.info_hash, classify_meta_files(&validated_info))
+            let _validated_info = parsed.info.data.validate()?;
+            parsed.info_hash
         };
         let hash = id20.as_string().to_ascii_lowercase();
 
@@ -1302,36 +1327,8 @@ impl TorrentEngine {
             stored_path,
         };
 
-        if let Some(existing) = self.session.get(TorrentIdOrHash::Hash(id20)) {
-            return self.register_existing_handle(&hash, existing, source).await;
-        }
-
-        let initial_only_files: Vec<usize> =
-            compute_only_files_set(&files, &HashSet::new()).into_iter().collect();
-
-        let data_dir_str = self.ensure_data_dir_str(&hash)?;
-
-        let add_resp = self
-            .session
-            .add_torrent(
-                AddTorrent::from_bytes(raw_bytes),
-                Some(AddTorrentOptions {
-                    paused: false,
-                    overwrite: true,
-                    only_files: Some(initial_only_files),
-                    output_folder: Some(data_dir_str),
-                    disable_trackers: self.options.disable_trackers,
-                    ..Default::default()
-                }),
-            )
+        self.add_torrent_bytes_and_register(&hash, id20, raw_bytes, source, None)
             .await
-            .context("failed to add torrent file to session")?;
-
-        let handle = add_resp
-            .into_handle()
-            .context("unexpected list-only response when adding torrent file")?;
-
-        self.register_existing_handle(&hash, handle, source).await
     }
 
     async fn register_existing_handle(
@@ -1989,17 +1986,11 @@ impl TorrentEngine {
         }
     }
 
-    /// Cancels active tasks for `info_hash` and removes the torrent from the live session (preserving files).
-    pub async fn close_torrent(&self, info_hash: &str) -> anyhow::Result<()> {
-        let hash = normalize_info_hash(info_hash)?;
-        let id20 = Id20::from_str(&hash)?;
-        let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
-        let _op_guard = op_lock.lock().await;
-
+    fn cancel_and_detach_local_state(&self, hash: &str) {
         let tokens_to_cancel: Vec<CancellationToken> = {
             let mut guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             let mut tokens = Vec::new();
-            if let Some(mut entry) = guard.remove(&hash) {
+            if let Some(mut entry) = guard.remove(hash) {
                 for (_, active) in entry.full_download_tasks.drain() {
                     tokens.push(active.cancel);
                 }
@@ -2008,13 +1999,13 @@ impl TorrentEngine {
             tasks.retain(|_, handle| match handle {
                 TaskKindHandle::Chunk {
                     info_hash, cancel, ..
-                } if info_hash == &hash => {
+                } if info_hash == hash => {
                     tokens.push(cancel.clone());
                     false
                 }
                 TaskKindHandle::FullDownload {
                     info_hash, cancel, ..
-                } if info_hash == &hash => {
+                } if info_hash == hash => {
                     tokens.push(cancel.clone());
                     false
                 }
@@ -2023,13 +2014,40 @@ impl TorrentEngine {
             self.currently_open_segments
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(h, _), _| h != &hash);
+                .retain(|(h, _), _| h != hash);
             tokens
         };
         for token in tokens_to_cancel {
             token.cancel();
         }
-        self.stream_coordinator.clear_torrent(&hash);
+        self.stream_coordinator.clear_torrent(hash);
+    }
+
+    /// Cancels active tasks for `info_hash` and pauses the torrent in the session (preserving fastresume state).
+    pub async fn close_torrent(&self, info_hash: &str) -> anyhow::Result<()> {
+        let hash = normalize_info_hash(info_hash)?;
+        let id20 = Id20::from_str(&hash)?;
+        let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
+        let _op_guard = op_lock.lock().await;
+
+        self.cancel_and_detach_local_state(&hash);
+
+        if let Some(existing) = self.session.get(TorrentIdOrHash::Hash(id20))
+            && !existing.is_paused()
+        {
+            let _ = self.session.pause(&existing).await;
+        }
+        Ok(())
+    }
+
+    /// Cancels active tasks for `info_hash` and removes the torrent from the live session and persistence DB.
+    pub async fn remove_torrent_from_session(&self, info_hash: &str) -> anyhow::Result<()> {
+        let hash = normalize_info_hash(info_hash)?;
+        let id20 = Id20::from_str(&hash)?;
+        let op_lock = torrent_op_lock_for(&self.torrent_op_locks, &hash);
+        let _op_guard = op_lock.lock().await;
+
+        self.cancel_and_detach_local_state(&hash);
 
         if self.session.get(TorrentIdOrHash::Hash(id20)).is_some() {
             self.session
@@ -2042,6 +2060,15 @@ impl TorrentEngine {
 
     /// Stops the embedded HTTP server, all background tasks, and the `librqbit::Session`.
     pub async fn shutdown(&self) {
+        let handles: Vec<Arc<ManagedTorrent>> = {
+            let guard = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().map(|e| e.handle.clone()).collect()
+        };
+        for handle in handles {
+            if !handle.is_paused() {
+                let _ = self.session.pause(&handle).await;
+            }
+        }
         self.shutdown_token.cancel();
         self.stream_coordinator.clear_all();
         self.session.stop().await;
@@ -4012,5 +4039,63 @@ mod tests {
             512 * 1024,
             0,
         ));
+    }
+
+    #[tokio::test]
+    async fn open_magnet_caches_source_torrent_and_reopens_offline_fast() {
+        let dir = TempDir::new().unwrap();
+        let seed_dir = dir.path().join("seed_magnet_cache");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(seed_dir.join("movie.mkv"), vec![0x22u8; 32 * 1024]).unwrap();
+        let srt_bytes = b"1\n00:00:00,500 --> 00:00:01,500\nOffline cached magnet sub\n".to_vec();
+        std::fs::write(seed_dir.join("movie.srt"), &srt_bytes).unwrap();
+
+        let (seeder, _torrent_path, magnet, tracker_cancel) =
+            start_local_seeder(&dir.path().join("seeder"), &seed_dir).await;
+
+        let app_data = dir.path().join("leecher_app");
+        let store = Arc::new(ProjectStore::with_root(app_data.clone()).unwrap());
+        let engine = TorrentEngine::new_with_options(
+            store.clone(),
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: false,
+                magnet_resolve_timeout: Duration::from_secs(20),
+                subtitle_read_timeout: Duration::from_secs(20),
+            },
+        )
+        .await
+        .unwrap();
+
+        let opened = engine.open_magnet(&magnet).await.unwrap();
+        let cached_source = store.torrent_dir(&opened.info_hash).join("source.torrent");
+        assert!(cached_source.is_file(), "open_magnet must cache source.torrent locally");
+        engine.close_torrent(&opened.info_hash).await.unwrap();
+        tracker_cancel.cancel();
+        engine.shutdown().await;
+        seeder.stop().await;
+
+        // Fresh engine completely offline (no seeder, no trackers, no DHT):
+        // opening the magnet URI must succeed quickly using cached source.torrent + fastresume.
+        let store2 = Arc::new(ProjectStore::with_root(app_data).unwrap());
+        let engine2 = TorrentEngine::new_with_options(
+            store2,
+            TorrentEngineOptions {
+                disable_dht: true,
+                disable_lsd: true,
+                disable_trackers: true,
+                magnet_resolve_timeout: Duration::from_secs(2),
+                subtitle_read_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+
+        let reopened = engine2.open_magnet(&magnet).await.unwrap();
+        assert_eq!(reopened.info_hash, opened.info_hash);
+        assert_eq!(reopened.files.len(), 2);
+        engine2.remove_torrent_from_session(&reopened.info_hash).await.unwrap();
+        engine2.shutdown().await;
     }
 }

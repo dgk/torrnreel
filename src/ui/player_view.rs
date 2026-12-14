@@ -645,12 +645,37 @@ fn render_subtitles_panel(
                 ui.label("Subtitle file contains no cues.");
             }
             crate::app::SubtitleSource::Embedded(_) => {
-                ui.label(
-                    "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
-                );
+                if app.active_segments_missing_subtitles {
+                    ui.label(
+                        "Downloaded blocks were cached without embedded subtitle streams.",
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .button("Refresh Subtitles in Downloaded Segments")
+                        .clicked()
+                    {
+                        app.refresh_segments_for_embedded_subtitles();
+                    }
+                } else {
+                    ui.label(
+                        "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
+                    );
+                }
             }
         }
         return;
+    }
+
+    if app.active_segments_missing_subtitles
+        && matches!(selected_source, Some(crate::app::SubtitleSource::Embedded(_)))
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Some older segments lack subtitle streams.");
+            if ui.small_button("Refresh").clicked() {
+                app.refresh_segments_for_embedded_subtitles();
+            }
+        });
+        ui.add_space(4.0);
     }
 
     let query = app.player_ui.subtitle_query.trim().to_lowercase();

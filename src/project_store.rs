@@ -143,6 +143,14 @@ impl ProjectStore {
         Ok(dst)
     }
 
+    pub fn save_torrent_bytes(&self, info_hash: &str, bytes: &[u8]) -> Result<PathBuf, StoreError> {
+        let normalized = normalize_and_validate_hash(info_hash)?;
+        let _guard = self.lock_io();
+        let dst = self.torrent_dir_unlocked(&normalized).join("source.torrent");
+        write_bytes_atomic(&dst, bytes)?;
+        Ok(dst)
+    }
+
     pub fn load_torrent_state(&self, info_hash: &str) -> Result<TorrentState, StoreError> {
         let normalized = normalize_and_validate_hash(info_hash)?;
         let _guard = self.lock_io();
@@ -255,18 +263,22 @@ fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T,
 }
 
 fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), StoreError> {
+    let json = serde_json::to_vec_pretty(val)?;
+    write_bytes_atomic(path, &json)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("data.json");
+        .unwrap_or("data.bin");
     let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", Uuid::new_v4()));
-    let json = serde_json::to_vec_pretty(val)?;
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(&json)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;

@@ -212,6 +212,28 @@ fn is_supported_text_subtitle_codec(id: ffmpeg::codec::Id) -> bool {
     )
 }
 
+/// Result of extracting embedded text subtitle cues from a single downloaded block/file.
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedSubtitleExtractResult {
+    pub cues: Vec<SubtitleCue>,
+    pub segment_missing_subtitles: bool,
+}
+
+fn count_supported_subtitle_streams(path: &Path) -> usize {
+    let Ok(_) = crate::init_media() else {
+        return 0;
+    };
+    let Ok(ictx) = ffmpeg::format::input(path) else {
+        return 0;
+    };
+    ictx.streams()
+        .filter(|s| {
+            s.parameters().medium() == ffmpeg::media::Type::Subtitle
+                && is_supported_text_subtitle_codec(s.parameters().id())
+        })
+        .count()
+}
+
 /// Extracts decoded text subtitle cues for `track_ordinal` (0-based among supported
 /// embedded text subtitle tracks) from a local `.mkv`/video file, shifting timestamps
 /// by `segment_start_ms`.
@@ -220,6 +242,16 @@ pub fn extract_embedded_subtitles(
     segment_start_ms: u64,
     track_ordinal: usize,
 ) -> Result<Vec<SubtitleCue>> {
+    extract_embedded_subtitles_with_status(path, segment_start_ms, track_ordinal).map(|r| r.cues)
+}
+
+/// Like [`extract_embedded_subtitles`], also reporting whether the inspected container lacks
+/// the requested embedded subtitle track stream (e.g., segments cached by older builds).
+pub fn extract_embedded_subtitles_with_status(
+    path: &Path,
+    segment_start_ms: u64,
+    track_ordinal: usize,
+) -> Result<EmbeddedSubtitleExtractResult> {
     crate::init_media()?;
     let mut ictx = ffmpeg::format::input(path).with_context(|| {
         format!(
@@ -237,7 +269,10 @@ pub fn extract_embedded_subtitles(
             })
             .nth(track_ordinal)
         else {
-            return Ok(Vec::new());
+            return Ok(EmbeddedSubtitleExtractResult {
+                cues: Vec::new(),
+                segment_missing_subtitles: true,
+            });
         };
 
         let codec_id = stream.parameters().id();
@@ -320,7 +355,10 @@ pub fn extract_embedded_subtitles(
         }
     }
 
-    Ok(cues)
+    Ok(EmbeddedSubtitleExtractResult {
+        cues,
+        segment_missing_subtitles: false,
+    })
 }
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
@@ -1009,6 +1047,8 @@ pub fn reconcile_and_rebuild_segments(
         if existing.start_ms == merged_start
             && existing.end_ms == merged_end
             && existing_path.exists()
+            && count_supported_subtitle_streams(new_segment_path)
+                <= count_supported_subtitle_streams(&existing_path)
         {
             let mut deleted_files = Vec::new();
             if new_segment_path != existing_path
