@@ -46,6 +46,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    match store.cleanup_orphaned_tmp_clipboard_clips() {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(removed, "cleaned orphaned temporary clipboard clip files");
+        }
+        Err(err) => {
+            tracing::warn!("failed cleaning orphaned temporary clipboard clips: {err}");
+        }
+        _ => {}
+    }
+
     let engine = Arc::new(rt.block_on(TorrentEngine::new(Arc::clone(&store)))?);
     let engine_for_shutdown = Arc::clone(&engine);
 

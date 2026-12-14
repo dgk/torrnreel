@@ -1471,6 +1471,8 @@ impl TorrNReelApp {
                     audio_stream_index,
                     exported_mp4_path: None,
                     updated_at: Utc::now(),
+                    export_outdated: false,
+                    copied_to_clipboard: false,
                 });
                 id
             };
@@ -2392,6 +2394,8 @@ mod tests {
             audio_stream_index: 0,
             exported_mp4_path: None,
             updated_at: Utc::now(),
+            export_outdated: false,
+            copied_to_clipboard: false,
         };
         let partial_seg = SegmentRecord {
             id: "seg_partial".to_string(),

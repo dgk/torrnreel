@@ -83,6 +83,7 @@ impl SettingsDraft {
             initial_chunk_after_ms: self.initial_chunk_after_secs.max(1).saturating_mul(1000),
             expand_delta_ms: self.expand_delta_secs.max(1).saturating_mul(1000),
             show_subtitles_in_player: self.show_subtitles_in_player,
+            ..AppSettings::default()
         }
     }
 }
@@ -249,6 +250,7 @@ mod tests {
             initial_chunk_after_ms: 45_000,
             expand_delta_ms: 20_000,
             show_subtitles_in_player: true,
+            ..AppSettings::default()
         };
         let mut draft = SettingsDraft::from(&original);
         assert_eq!(draft.cache_dir_override, "D:/cache");
