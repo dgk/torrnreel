@@ -1,3 +1,4 @@
+pub mod app;
 pub mod chunk_cache;
 pub mod clip_exporter;
 pub mod media_player;
@@ -5,6 +6,7 @@ pub mod model;
 pub mod project_store;
 pub mod subtitle_index;
 pub mod torrent_engine;
+pub mod ui;
 
 pub fn init_media() -> Result<(), ffmpeg_the_third::Error> {
     static NETWORK_INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
