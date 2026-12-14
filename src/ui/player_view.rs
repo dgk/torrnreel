@@ -469,43 +469,91 @@ fn render_subtitles_panel(
     ui.heading("Subtitles");
     ui.add_space(4.0);
 
-    if subtitle_files.is_empty() {
-        ui.label("No external subtitle files in this torrent");
+    let embedded_tracks = app
+        .active_video_state()
+        .and_then(|v| v.probe.as_ref())
+        .map(|p| p.embedded_subtitle_tracks.clone())
+        .unwrap_or_default();
+
+    if subtitle_files.is_empty() && embedded_tracks.is_empty() {
+        if app.probing_video_id == Some(file_id) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking for embedded subtitle tracks...");
+            });
+        } else {
+            ui.label("No external or embedded subtitles found.");
+        }
         return;
     }
 
-    let selected_id = app
+    let selected_source = app
         .active_video_state()
-        .and_then(|v| v.selected_subtitle_file_id);
+        .and_then(crate::app::selected_subtitle_source);
 
-    let selected_label = selected_id
-        .and_then(|id| subtitle_files.iter().find(|f| f.file_id == id))
-        .map(|f| {
-            f.relative_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| f.relative_path.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "Select subtitle file...".to_string());
+    let selected_label = match selected_source {
+        Some(crate::app::SubtitleSource::External(id)) => subtitle_files
+            .iter()
+            .find(|f| f.file_id == id)
+            .map(|f| {
+                f.relative_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| f.relative_path.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Select subtitle source...".to_string()),
+        Some(crate::app::SubtitleSource::Embedded(ord)) => embedded_tracks
+            .get(ord)
+            .map(|track| {
+                format_stream_track_label(
+                    "Embedded",
+                    ord,
+                    track.language.as_deref(),
+                    track.title.as_deref(),
+                    &track.codec,
+                )
+            })
+            .unwrap_or_else(|| format!("Embedded #{}", ord + 1)),
+        None => "Select subtitle source...".to_string(),
+    };
 
-    let mut next_selected: Option<Option<usize>> = None;
+    let mut next_selected: Option<Option<crate::app::SubtitleSource>> = None;
     egui::ComboBox::from_id_salt("subtitle_file_combo")
         .width(ui.available_width())
         .selected_text(selected_label)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(selected_id.is_none(), "None").clicked() {
+            if ui.selectable_label(selected_source.is_none(), "None").clicked() {
                 next_selected = Some(None);
             }
             for sub in subtitle_files {
                 let name = sub.relative_path.to_string_lossy();
-                let is_sel = selected_id == Some(sub.file_id);
-                if ui.selectable_label(is_sel, name.as_ref()).clicked() {
-                    next_selected = Some(Some(sub.file_id));
+                let source = crate::app::SubtitleSource::External(sub.file_id);
+                if ui
+                    .selectable_label(selected_source == Some(source), name.as_ref())
+                    .clicked()
+                {
+                    next_selected = Some(Some(source));
+                }
+            }
+            for (ord, track) in embedded_tracks.iter().enumerate() {
+                let label = format_stream_track_label(
+                    "Embedded",
+                    ord,
+                    track.language.as_deref(),
+                    track.title.as_deref(),
+                    &track.codec,
+                );
+                let source = crate::app::SubtitleSource::Embedded(ord);
+                if ui
+                    .selectable_label(selected_source == Some(source), label)
+                    .clicked()
+                {
+                    next_selected = Some(Some(source));
                 }
             }
         });
     if let Some(sel) = next_selected {
-        app.select_subtitle_file(sel);
+        app.select_subtitle_source(sel);
     }
 
     ui.add_space(6.0);
@@ -581,7 +629,7 @@ fn render_subtitles_panel(
 
     ui.separator();
 
-    if selected_id.is_some() && app.loading_subtitle_file_id == selected_id {
+    if selected_source.is_some() && app.loading_subtitle_source == selected_source {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label("Loading subtitle cues...");
@@ -589,8 +637,19 @@ fn render_subtitles_panel(
         return;
     }
 
-    if selected_id.is_some() && app.active_subtitles.is_empty() {
-        ui.label("Subtitle file contains no cues.");
+    if let Some(source) = selected_source
+        && app.active_subtitles.is_empty()
+    {
+        match source {
+            crate::app::SubtitleSource::External(_) => {
+                ui.label("Subtitle file contains no cues.");
+            }
+            crate::app::SubtitleSource::Embedded(_) => {
+                ui.label(
+                    "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
+                );
+            }
+        }
         return;
     }
 
@@ -733,6 +792,31 @@ fn render_video_canvas(
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+
+        if app.settings.show_subtitles_in_player
+            && let Some(cue) =
+                crate::subtitle_index::active_cue_at(&app.active_subtitles, app.player_position_ms)
+        {
+            let max_width = (draw_rect.width() * 0.85).max(120.0);
+            let font_size = (draw_rect.height() * 0.045).clamp(14.0, 24.0);
+            let galley = painter.layout(
+                cue.text.clone(),
+                egui::FontId::proportional(font_size),
+                egui::Color32::WHITE,
+                max_width,
+            );
+            let pad = egui::vec2(12.0, 6.0);
+            let bottom_margin = (draw_rect.height() * 0.05).clamp(12.0, 28.0);
+            let box_size = galley.size() + pad * 2.0;
+            let box_center_x = draw_rect.center().x;
+            let box_bottom = draw_rect.bottom() - bottom_margin;
+            let box_rect = egui::Rect::from_min_size(
+                egui::pos2(box_center_x - box_size.x * 0.5, box_bottom - box_size.y),
+                box_size,
+            );
+            painter.rect_filled(box_rect, 4.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 195));
+            painter.galley(box_rect.min + pad, galley, egui::Color32::WHITE);
+        }
     } else {
         let message = if app.pending_single_open_task.is_some() {
             "Downloading segment for playback..."
@@ -818,15 +902,31 @@ fn render_transport_controls(
 }
 
 fn format_audio_track_label(ordinal: usize, track: &crate::model::AudioTrack) -> String {
+    format_stream_track_label(
+        "Track",
+        ordinal,
+        track.language.as_deref(),
+        track.title.as_deref(),
+        &track.codec,
+    )
+}
+
+fn format_stream_track_label(
+    prefix: &str,
+    ordinal: usize,
+    language: Option<&str>,
+    title: Option<&str>,
+    codec: &str,
+) -> String {
     let mut parts = Vec::new();
-    if let Some(lang) = &track.language {
-        parts.push(lang.clone());
+    if let Some(lang) = language {
+        parts.push(lang.to_string());
     }
-    if let Some(title) = &track.title {
-        parts.push(title.clone());
+    if let Some(t) = title {
+        parts.push(t.to_string());
     }
-    parts.push(track.codec.clone());
-    format!("Track {} ({})", ordinal + 1, parts.join(", "))
+    parts.push(codec.to_string());
+    format!("{prefix} {} ({})", ordinal + 1, parts.join(", "))
 }
 
 fn render_global_timeline(

@@ -27,7 +27,7 @@
 
 ### Out of Scope for v1 (Intentional Limitations)
 - Loading external subtitles from local disk outside the torrent or via online APIs (OpenSubtitles, etc.).
-- Extracting embedded subtitles muxed inside `.mkv`/`.mp4` containers before downloading the file (since Matroska/MP4 subtitle packets are interleaved across clusters/chunks throughout the entire file).
+- Extracting embedded text subtitles from un-downloaded interleaved clusters of `.mkv`/`.mp4` files ahead of downloading those video ranges (embedded text subtitles are preserved in downloaded segments/full videos and extracted for already-downloaded blocks).
 - Hardsubbing (burning subtitles into video frames), GIF/WebM export, or messenger-size compression presets.
 
 ---
@@ -161,12 +161,12 @@ Root data directory is resolved via `directories::ProjectDirs` (with settings ov
 ### Level 3: Player & Clipping Workspace (`PlayerView`)
 - **Top bar:** `← Back` (returns to Level 2 if `video_count >= 2`, else Level 1), video filename, **Download Full Video** button (shows `%` progress and switches to **Stop** while running), and a compact active parallel chunk downloads strip with progress and individual **Stop (`×`)** buttons.
 - **Left panel (Subtitles):**
-  - Subtitle file selector (when multiple subtitles exist in the torrent).
+  - Unified subtitle source selector covering external torrent subtitle files (`.srt`, `.ass`, `.ssa`) and embedded text subtitle tracks probed from the video container (auto-selecting the first embedded track when no external subtitles exist in the torrent), extracting and merging cues from already-downloaded segments or the 100%-downloaded file.
   - Search input, **Download Selected** button (active when cues are checked), and scrollable match list with checkboxes `[ ] [HH:MM:SS] Text`.
   - Checking multiple cues and clicking **Download Selected** launches **parallel** downloads for all checked chunks (no queue); if the player is empty, the first completed segment opens automatically, while subsequent chunks appear on the timeline without switching the player.
   - Clicking a cue's text checks if `T` is already covered by a downloaded segment (or completed full file): if yes, jumps immediately to `T`; if no, starts `fetch_segment(T)` in parallel and opens it on completion only if the user hasn't switched to another segment while waiting.
 - **Center area (Video & Timelines):**
-  - Video viewport (`TextureHandle` preserving aspect ratio) + transport controls: `Play` / `Pause`, current time / duration, volume slider, audio track selector.
+  - Video viewport (`TextureHandle` preserving aspect ratio, with an optional bottom subtitle overlay controlled by **Settings → Show subtitles overlay in player**, off by default) + transport controls: `Play` / `Pause`, current time / duration, volume slider, audio track selector.
   - **Full Movie Timeline (`0 .. duration_ms`):**
     - Base movie track;
     - **Downloaded segments** layer (teal/blue bars; full bar at 100% full download);

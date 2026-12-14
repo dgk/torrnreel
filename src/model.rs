@@ -28,6 +28,14 @@ pub struct AudioTrack {
     pub title: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbeddedSubtitleTrack {
+    pub stream_index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoProbe {
     pub duration_ms: u64,
@@ -35,6 +43,10 @@ pub struct VideoProbe {
     pub height: u32,
     pub fps: f64,
     pub audio_tracks: Vec<AudioTrack>,
+    #[serde(default)]
+    pub embedded_subtitle_tracks: Vec<EmbeddedSubtitleTrack>,
+    #[serde(default)]
+    pub subtitle_tracks_probed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +75,8 @@ pub struct VideoFileState {
     pub size_bytes: u64,
     pub probe: Option<VideoProbe>,
     pub selected_subtitle_file_id: Option<usize>,
+    #[serde(default)]
+    pub selected_embedded_subtitle_index: Option<usize>,
     pub is_fully_downloaded: bool,
     pub segments: Vec<SegmentRecord>,
     pub clips: Vec<ClipRecord>,
@@ -81,6 +95,8 @@ pub struct AppSettings {
     pub initial_chunk_before_ms: u64,
     pub initial_chunk_after_ms: u64,
     pub expand_delta_ms: u64,
+    #[serde(default)]
+    pub show_subtitles_in_player: bool,
 }
 
 impl Default for AppSettings {
@@ -91,6 +107,7 @@ impl Default for AppSettings {
             initial_chunk_before_ms: 15_000,
             initial_chunk_after_ms: 30_000,
             expand_delta_ms: 30_000,
+            show_subtitles_in_player: false,
         }
     }
 }

@@ -383,6 +383,7 @@ mod tests {
                 size_bytes: 1024,
                 probe: None,
                 selected_subtitle_file_id: Some(1),
+                selected_embedded_subtitle_index: None,
                 is_fully_downloaded: false,
                 segments: vec![],
                 clips: vec![],
@@ -415,6 +416,7 @@ mod tests {
             initial_chunk_before_ms: 10_000,
             initial_chunk_after_ms: 45_000,
             expand_delta_ms: 20_000,
+            show_subtitles_in_player: true,
         };
         store.update_settings(&updated).unwrap();
 

@@ -1,4 +1,7 @@
-use crate::model::{AudioTrack, SegmentRecord, VideoFileState, VideoProbe};
+use crate::model::{
+    AudioTrack, EmbeddedSubtitleTrack, SegmentRecord, VideoFileState, VideoProbe,
+};
+use crate::subtitle_index::{SubtitleCue, clean_ass_dialogue_text};
 use anyhow::{Context, Result};
 use ffmpeg_the_third as ffmpeg;
 use ffmpeg_the_third::rescale::Rescale;
@@ -167,13 +170,157 @@ fn probe_from_input(ictx: &ffmpeg::format::context::Input, input_label: &str) ->
         })
         .collect();
 
+    let embedded_subtitle_tracks = ictx
+        .streams()
+        .filter(|s| {
+            s.parameters().medium() == ffmpeg::media::Type::Subtitle
+                && is_supported_text_subtitle_codec(s.parameters().id())
+        })
+        .map(|s| {
+            let params = s.parameters();
+            let meta = s.metadata();
+            EmbeddedSubtitleTrack {
+                stream_index: s.index(),
+                codec: params.id().name().to_string(),
+                language: non_empty_trimmed(meta.get("language")),
+                title: non_empty_trimmed(meta.get("title")),
+            }
+        })
+        .collect();
+
     Ok(VideoProbe {
         duration_ms,
         width,
         height,
         fps,
         audio_tracks,
+        embedded_subtitle_tracks,
+        subtitle_tracks_probed: true,
     })
+}
+
+fn is_supported_text_subtitle_codec(id: ffmpeg::codec::Id) -> bool {
+    matches!(
+        id,
+        ffmpeg::codec::Id::SUBRIP
+            | ffmpeg::codec::Id::SRT
+            | ffmpeg::codec::Id::ASS
+            | ffmpeg::codec::Id::SSA
+            | ffmpeg::codec::Id::TEXT
+            | ffmpeg::codec::Id::MOV_TEXT
+            | ffmpeg::codec::Id::WEBVTT
+    )
+}
+
+/// Extracts decoded text subtitle cues for `track_ordinal` (0-based among supported
+/// embedded text subtitle tracks) from a local `.mkv`/video file, shifting timestamps
+/// by `segment_start_ms`.
+pub fn extract_embedded_subtitles(
+    path: &Path,
+    segment_start_ms: u64,
+    track_ordinal: usize,
+) -> Result<Vec<SubtitleCue>> {
+    crate::init_media()?;
+    let mut ictx = ffmpeg::format::input(path).with_context(|| {
+        format!(
+            "failed to open media for subtitle extraction: {}",
+            path.display()
+        )
+    })?;
+
+    let (target_stream_idx, stream_tb, is_ass_like, mut decoder) = {
+        let Some(stream) = ictx
+            .streams()
+            .filter(|s| {
+                s.parameters().medium() == ffmpeg::media::Type::Subtitle
+                    && is_supported_text_subtitle_codec(s.parameters().id())
+            })
+            .nth(track_ordinal)
+        else {
+            return Ok(Vec::new());
+        };
+
+        let codec_id = stream.parameters().id();
+        let is_ass_like = matches!(
+            codec_id,
+            ffmpeg::codec::Id::ASS
+                | ffmpeg::codec::Id::SSA
+                | ffmpeg::codec::Id::SUBRIP
+                | ffmpeg::codec::Id::SRT
+                | ffmpeg::codec::Id::MOV_TEXT
+                | ffmpeg::codec::Id::WEBVTT
+        );
+        let tb = stream.time_base();
+        let mut ctx = ffmpeg::codec::Context::from_parameters(stream.parameters())?;
+        unsafe {
+            (*ctx.as_mut_ptr()).pkt_timebase = tb.into();
+        }
+        let decoder = ctx
+            .decoder()
+            .subtitle()
+            .with_context(|| format!("failed to open subtitle decoder for track #{track_ordinal}"))?;
+        (stream.index(), tb, is_ass_like, decoder)
+    };
+
+    let mut cues = Vec::new();
+    let mut sub = ffmpeg::Subtitle::new();
+    for packet_item in ictx.packets() {
+        let (stream, pkt) = packet_item?;
+        if stream.index() != target_stream_idx {
+            continue;
+        }
+        if !decoder.decode(&pkt, &mut sub)? {
+            continue;
+        }
+
+        let base_pts_ms = sub
+            .pts()
+            .map(|pts_us| (pts_us.max(0) / 1_000) as u64)
+            .or_else(|| {
+                pkt.pts()
+                    .map(|p| p.rescale(stream_tb, ffmpeg::Rational(1, 1000)).max(0) as u64)
+            })
+            .unwrap_or(0);
+        let rel_start_ms = u64::from(sub.start());
+        let start_ms = segment_start_ms.saturating_add(base_pts_ms.saturating_add(rel_start_ms));
+        let sub_end_ms = u64::from(sub.end());
+        let dur_ms = if sub_end_ms > rel_start_ms {
+            sub_end_ms - rel_start_ms
+        } else if pkt.duration() > 0 {
+            pkt.duration()
+                .rescale(stream_tb, ffmpeg::Rational(1, 1000))
+                .max(1) as u64
+        } else {
+            2_000
+        };
+        let end_ms = start_ms.saturating_add(dur_ms);
+
+        let lines: Vec<String> = sub
+            .rects()
+            .filter_map(|rect| {
+                let raw = match (rect.ass(), rect.text()) {
+                    (Some(ass), _) if !ass.trim().is_empty() => ass,
+                    (_, Some(txt)) if !txt.trim().is_empty() => txt,
+                    _ => return None,
+                };
+                let cleaned = if is_ass_like || rect.ass().is_some() {
+                    clean_ass_dialogue_text(raw)
+                } else {
+                    raw.trim().to_string()
+                };
+                (!cleaned.is_empty()).then_some(cleaned)
+            })
+            .collect();
+        if !lines.is_empty() {
+            cues.push(SubtitleCue {
+                start_ms,
+                end_ms,
+                text: lines.join("\n"),
+            });
+        }
+    }
+
+    Ok(cues)
 }
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
@@ -437,6 +584,7 @@ struct RemuxSetup {
     in_time_bases: Vec<ffmpeg::Rational>,
     out_time_bases: Vec<ffmpeg::Rational>,
     stream_map: Vec<Option<usize>>,
+    num_av_streams: usize,
     num_out_streams: usize,
 }
 
@@ -477,6 +625,18 @@ fn setup_remux_streams(
             next_out_idx += 1;
         }
     }
+    let num_av_streams = next_out_idx;
+
+    for in_stream in ictx.streams() {
+        let in_idx = in_stream.index();
+        if in_stream.parameters().medium() == ffmpeg::media::Type::Subtitle
+            && is_supported_text_subtitle_codec(in_stream.parameters().id())
+        {
+            add_copied_stream(octx, &in_stream)?;
+            stream_map[in_idx] = Some(next_out_idx);
+            next_out_idx += 1;
+        }
+    }
 
     octx.write_header()?;
     let out_time_bases: Vec<ffmpeg::Rational> = octx.streams().map(|s| s.time_base()).collect();
@@ -486,6 +646,7 @@ fn setup_remux_streams(
         in_time_bases,
         out_time_bases,
         stream_map,
+        num_av_streams,
         num_out_streams: next_out_idx,
     })
 }
@@ -635,7 +796,7 @@ fn fetch_range_into_tmp(
         }
 
         if stream_past_end[out_idx] {
-            if stream_past_end.iter().all(|&done| done)
+            if stream_past_end[..setup.num_av_streams].iter().all(|&done| done)
                 || (stream_past_end[video_out_idx]
                     && timing.pts_ms > end_ms.saturating_add(STREAM_END_GUARD_MS))
             {
@@ -644,11 +805,13 @@ fn fetch_range_into_tmp(
             continue;
         }
 
-        if timing.pts_ms >= end_ms && stream_written_end_ms[out_idx] >= end_ms {
+        if timing.pts_ms >= end_ms
+            && (out_idx >= setup.num_av_streams || stream_written_end_ms[out_idx] >= end_ms)
+        {
             let decode_ms = timing.dts_ms.unwrap_or(timing.pts_ms);
             if !is_video || decode_ms >= end_ms {
                 stream_past_end[out_idx] = true;
-                if stream_past_end.iter().all(|&done| done) {
+                if stream_past_end[..setup.num_av_streams].iter().all(|&done| done) {
                     break;
                 }
             }
@@ -1287,6 +1450,7 @@ mod tests {
             size_bytes: 100,
             probe: None,
             selected_subtitle_file_id: None,
+            selected_embedded_subtitle_index: None,
             is_fully_downloaded: false,
             segments: vec![SegmentRecord {
                 id: "s1".into(),

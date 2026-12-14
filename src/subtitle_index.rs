@@ -316,6 +316,44 @@ fn parse_ass_dialogue(rest: &str, format: AssEventFormat) -> Option<SubtitleCue>
     })
 }
 
+/// Cleans an FFmpeg decoded ASS rect string (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`)
+/// or plain ASS dialogue text by stripping ASS override tags and normalizing line breaks.
+pub fn clean_ass_dialogue_text(raw: &str) -> String {
+    let payload = {
+        let mut rest = raw;
+        let mut comma_count = 0;
+        for _ in 0..8 {
+            if let Some(idx) = rest.find(',') {
+                rest = &rest[idx + 1..];
+                comma_count += 1;
+            } else {
+                break;
+            }
+        }
+        if comma_count == 8 { rest } else { raw }
+    };
+    let cleaned = clean_ass_text(payload);
+    cleaned.trim().to_string()
+}
+
+/// Sorts subtitle cues chronologically and removes exact duplicates across segments.
+pub fn merge_subtitle_cues(mut cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
+    cues.sort_by(|a, b| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.end_ms.cmp(&b.end_ms))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    cues.dedup_by(|a, b| a.text == b.text && a.start_ms.abs_diff(b.start_ms) <= 50 && a.end_ms.abs_diff(b.end_ms) <= 50);
+    cues
+}
+
+/// Returns the active subtitle cue covering `pos_ms`, if any.
+pub fn active_cue_at(cues: &[SubtitleCue], pos_ms: u64) -> Option<&SubtitleCue> {
+    cues.iter()
+        .rfind(|cue| pos_ms >= cue.start_ms && pos_ms <= cue.end_ms)
+}
+
 fn clean_ass_text(input: &str) -> String {
     let stripped = strip_ass_overrides(input);
     let mut out = String::with_capacity(stripped.len());
@@ -573,5 +611,35 @@ mod tests {
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Keep me");
         assert_eq!(search_cues(&cues, "   ").len(), 1);
+    }
+
+    #[test]
+    fn cleans_ffmpeg_ass_rect_merges_segments_and_finds_active_cue() {
+        let ass_rect = "12,0,Default,,0,0,0,,{\\i1}First\\NSecond\\hLine";
+        assert_eq!(clean_ass_dialogue_text(ass_rect), "First\nSecond Line");
+        assert_eq!(clean_ass_dialogue_text("{\\b1}Plain\\nText"), "Plain\nText");
+
+        let merged = merge_subtitle_cues(vec![
+            SubtitleCue {
+                start_ms: 5_000,
+                end_ms: 6_500,
+                text: "Second".to_string(),
+            },
+            SubtitleCue {
+                start_ms: 1_000,
+                end_ms: 2_500,
+                text: "First".to_string(),
+            },
+            SubtitleCue {
+                start_ms: 1_010,
+                end_ms: 2_505,
+                text: "First".to_string(),
+            },
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "First");
+        assert_eq!(merged[1].text, "Second");
+        assert_eq!(active_cue_at(&merged, 1_500).map(|c| c.text.as_str()), Some("First"));
+        assert!(active_cue_at(&merged, 3_000).is_none());
     }
 }

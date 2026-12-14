@@ -45,6 +45,7 @@ pub struct SettingsDraft {
     pub initial_chunk_before_secs: u64,
     pub initial_chunk_after_secs: u64,
     pub expand_delta_secs: u64,
+    pub show_subtitles_in_player: bool,
 }
 
 impl From<&AppSettings> for SettingsDraft {
@@ -63,6 +64,7 @@ impl From<&AppSettings> for SettingsDraft {
             initial_chunk_before_secs: (settings.initial_chunk_before_ms / 1000).max(1),
             initial_chunk_after_secs: (settings.initial_chunk_after_ms / 1000).max(1),
             expand_delta_secs: (settings.expand_delta_ms / 1000).max(1),
+            show_subtitles_in_player: settings.show_subtitles_in_player,
         }
     }
 }
@@ -80,6 +82,7 @@ impl SettingsDraft {
             initial_chunk_before_ms: self.initial_chunk_before_secs.max(1).saturating_mul(1000),
             initial_chunk_after_ms: self.initial_chunk_after_secs.max(1).saturating_mul(1000),
             expand_delta_ms: self.expand_delta_secs.max(1).saturating_mul(1000),
+            show_subtitles_in_player: self.show_subtitles_in_player,
         }
     }
 }
@@ -186,6 +189,15 @@ pub fn show_settings_modal(ctx: &egui::Context, app: &mut TorrNReelApp) {
                     ui.end_row();
                 });
 
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label("Player Subtitles");
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut app.settings_draft.show_subtitles_in_player,
+                "Show subtitles overlay in player",
+            );
+
             ui.add_space(10.0);
             ui.separator();
             ui.horizontal(|ui| {
@@ -229,12 +241,14 @@ mod tests {
 
     #[test]
     fn settings_draft_roundtrips_app_settings() {
+        assert!(!AppSettings::default().show_subtitles_in_player);
         let original = AppSettings {
             cache_dir_override: Some(PathBuf::from("D:/cache")),
             export_dir_override: None,
             initial_chunk_before_ms: 12_000,
             initial_chunk_after_ms: 45_000,
             expand_delta_ms: 20_000,
+            show_subtitles_in_player: true,
         };
         let mut draft = SettingsDraft::from(&original);
         assert_eq!(draft.cache_dir_override, "D:/cache");
@@ -242,6 +256,7 @@ mod tests {
         assert_eq!(draft.initial_chunk_before_secs, 12);
         assert_eq!(draft.initial_chunk_after_secs, 45);
         assert_eq!(draft.expand_delta_secs, 20);
+        assert!(draft.show_subtitles_in_player);
 
         draft.export_dir_override = "  D:/exports  ".to_string();
         let converted = draft.to_app_settings();

@@ -2515,6 +2515,7 @@ fn ensure_video_state_mut<'a>(
         size_bytes: file_info.size_bytes,
         probe: None,
         selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: None,
         is_fully_downloaded: false,
         segments: Vec::new(),
         clips: Vec::new(),

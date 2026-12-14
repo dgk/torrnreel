@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use torrnreel::chunk_cache::{
-    ChunkCacheError, fetch_range_to_mkv, is_range_covered, local_to_global_ms, probe_video,
-    reconcile_and_rebuild_segments,
+    ChunkCacheError, extract_embedded_subtitles, fetch_range_to_mkv, is_range_covered,
+    local_to_global_ms, probe_video, reconcile_and_rebuild_segments,
 };
 use torrnreel::clip_exporter::{ExportRequest, export_clip};
 use torrnreel::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
@@ -309,6 +309,7 @@ fn probe_and_chunk_fetch_and_reconcile_expand_left_right() {
         size_bytes: std::fs::metadata(&src_path).unwrap().len(),
         probe: Some(probe.clone()),
         selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: None,
         is_fully_downloaded: false,
         segments: vec![],
         clips: vec![],
@@ -471,6 +472,7 @@ fn probe_and_chunk_reconcile_bridges_disjoint_segments() {
         size_bytes: 0,
         probe: None,
         selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: None,
         is_fully_downloaded: false,
         segments: vec![],
         clips: vec![],
@@ -677,6 +679,7 @@ fn probe_and_chunk_reconcile_avoids_locked_open_file_collision() {
         size_bytes: 0,
         probe: None,
         selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: None,
         is_fully_downloaded: false,
         segments: vec![
             torrnreel::model::SegmentRecord {
@@ -758,6 +761,7 @@ fn probe_and_chunk_reconcile_eof_collapse_reuses_open_segment() {
         size_bytes: 0,
         probe: None,
         selected_subtitle_file_id: None,
+        selected_embedded_subtitle_index: None,
         is_fully_downloaded: false,
         segments: vec![torrnreel::model::SegmentRecord {
             id: "eof-open".into(),
@@ -1683,6 +1687,128 @@ fn export_clip_from_offset_segment_and_cleanup_on_failure() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.ends_with(".tmp.mp4"), "leftover tmp file: {name}");
     }
+}
+
+#[test]
+fn probe_and_remux_preserve_and_extract_embedded_subtitles() {
+    torrnreel::init_media().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base_path = tmp.path().join("base.mkv");
+    generate_synthetic_mkv(&base_path).unwrap();
+
+    // Mux a copy containing two raw UTF-8 (S_TEXT/UTF8 / SUBRIP) subtitle tracks alongside
+    // the video and two audio streams to verify probing, segment copy, and cue extraction.
+    let src_path = tmp.path().join("with_subs.mkv");
+    {
+        let mut ictx = ffmpeg::format::input(&base_path).unwrap();
+        let mut octx = ffmpeg::format::output_as(&src_path, "matroska").unwrap();
+
+        let mut stream_tbs = Vec::new();
+        for in_s in ictx.streams() {
+            stream_tbs.push(in_s.time_base());
+            let mut out_s = octx.add_stream(None::<ffmpeg::Codec>).unwrap();
+            out_s.set_parameters(in_s.parameters());
+            unsafe {
+                (*out_s.parameters_mut().as_mut_ptr()).codec_tag = 0;
+            }
+            for (k, v) in in_s.metadata().iter() {
+                out_s.metadata_mut().set(k, v);
+            }
+        }
+
+        let mut add_sub_stream = |lang: &str, title: &str| -> usize {
+            let mut sub_s = octx.add_stream(None::<ffmpeg::Codec>).unwrap();
+            unsafe {
+                let p = sub_s.parameters_mut().as_mut_ptr();
+                (*p).codec_type = ffmpeg::media::Type::Subtitle.into();
+                (*p).codec_id = ffmpeg::codec::Id::SUBRIP.into();
+            }
+            sub_s.set_time_base(ffmpeg::Rational(1, 1000));
+            sub_s.metadata_mut().set("language", lang);
+            sub_s.metadata_mut().set("title", title);
+            sub_s.index()
+        };
+        let sub_rus_idx = add_sub_stream("rus", "Russian Subtitles");
+        let sub_eng_idx = add_sub_stream("eng", "English Subtitles");
+
+        octx.write_header().unwrap();
+        let out_tbs: Vec<ffmpeg::Rational> = octx.streams().map(|s| s.time_base()).collect();
+
+        for packet_item in ictx.packets() {
+            let (stream, mut pkt) = packet_item.unwrap();
+            let idx = stream.index();
+            pkt.set_stream(idx);
+            pkt.rescale_ts(stream_tbs[idx], out_tbs[idx]);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        let write_sub_cue = |octx: &mut ffmpeg::format::context::Output,
+                             stream_idx: usize,
+                             start_ms: i64,
+                             dur_ms: i64,
+                             text: &str| {
+            let mut pkt = ffmpeg::Packet::copy(text.as_bytes());
+            pkt.set_stream(stream_idx);
+            pkt.set_pts(Some(start_ms));
+            pkt.set_dts(Some(start_ms));
+            pkt.set_duration(dur_ms);
+            pkt.rescale_ts(ffmpeg::Rational(1, 1000), out_tbs[stream_idx]);
+            pkt.write_interleaved(octx).unwrap();
+        };
+
+        write_sub_cue(&mut octx, sub_rus_idx, 500, 1_000, "Привет, мир");
+        write_sub_cue(&mut octx, sub_rus_idx, 2_200, 1_200, "Вторая реплика");
+        write_sub_cue(&mut octx, sub_rus_idx, 3_600, 1_000, "Третья строка");
+        write_sub_cue(&mut octx, sub_eng_idx, 2_300, 1_100, "<i>Second line</i>");
+
+        octx.write_trailer().unwrap();
+    }
+
+    let src_str = src_path.to_string_lossy().into_owned();
+    let probe = probe_video(&src_str).unwrap();
+    assert_eq!(probe.audio_tracks.len(), 2, "audio tracks must stay intact");
+    assert_eq!(probe.embedded_subtitle_tracks.len(), 2);
+    assert_eq!(probe.embedded_subtitle_tracks[0].language.as_deref(), Some("rus"));
+    assert_eq!(probe.embedded_subtitle_tracks[0].title.as_deref(), Some("Russian Subtitles"));
+    assert_eq!(probe.embedded_subtitle_tracks[1].language.as_deref(), Some("eng"));
+
+    // Extract directly from full file at offset 0.
+    let full_rus = extract_embedded_subtitles(&src_path, 0, 0).unwrap();
+    assert_eq!(full_rus.len(), 3);
+    assert_eq!(full_rus[1].text, "Вторая реплика");
+    assert!((2_150..=2_250).contains(&full_rus[1].start_ms));
+
+    // Fetch sub-segment [2000, 5000] and verify embedded subtitle streams are remuxed
+    // and extracted with global timestamps shifted by segment_start_ms.
+    let seg_path = tmp.path().join("seg_2000_5000.mkv");
+    let cancel = CancellationToken::new();
+    let (seg_start_ms, _seg_end_ms) =
+        fetch_range_to_mkv(&src_str, &seg_path, 2_000, 5_000, &cancel, |_| {}).unwrap();
+    assert!(seg_start_ms >= 2_000, "expected segment start >= 2000ms, got {seg_start_ms}");
+
+    let seg_probe = probe_video(&seg_path.to_string_lossy()).unwrap();
+    assert_eq!(seg_probe.audio_tracks.len(), 2);
+    assert_eq!(seg_probe.embedded_subtitle_tracks.len(), 2);
+    assert_eq!(
+        seg_probe.embedded_subtitle_tracks[0].language.as_deref(),
+        Some("rus")
+    );
+
+    let seg_rus = extract_embedded_subtitles(&seg_path, seg_start_ms, 0).unwrap();
+    assert!(
+        seg_rus.iter().any(|c| c.text == "Вторая реплика" && c.start_ms.abs_diff(2_200) <= 50),
+        "expected segment rus cues with global timestamp ~2200ms, got {seg_rus:?}"
+    );
+    assert!(
+        seg_rus.iter().any(|c| c.text == "Третья строка" && c.start_ms.abs_diff(3_600) <= 50),
+        "expected segment rus cues with global timestamp ~3600ms, got {seg_rus:?}"
+    );
+
+    let seg_eng = extract_embedded_subtitles(&seg_path, seg_start_ms, 1).unwrap();
+    assert!(
+        seg_eng.iter().any(|c| c.text == "Second line" && c.start_ms.abs_diff(2_300) <= 50),
+        "expected stripped eng cue 'Second line' around 2300ms, got {seg_eng:?}"
+    );
 }
 
 
