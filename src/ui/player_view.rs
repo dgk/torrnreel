@@ -1351,39 +1351,53 @@ fn render_local_timeline(
             ));
 
             if !is_fully_downloaded {
+                let segments = v_state.map(|v| v.segments.as_slice()).unwrap_or(&[]);
+                let active_chunks = app.active_chunk_ranges_for_active_video();
+                let next_right = chunk_cache::compute_next_expand_right(
+                    segments,
+                    &active_chunks,
+                    seg_start,
+                    seg_end,
+                    duration_ms,
+                    app.settings.expand_delta_ms,
+                );
+                let next_left = chunk_cache::compute_next_expand_left(
+                    segments,
+                    &active_chunks,
+                    seg_start,
+                    seg_end,
+                    app.settings.expand_delta_ms,
+                );
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_expand_right = duration_ms > 0 && seg_end < duration_ms;
                     if ui
-                        .add_enabled(can_expand_right, egui::Button::new(format!("+{expand_secs}s →")))
+                        .add_enabled(
+                            next_right.is_some(),
+                            egui::Button::new(format!("+{expand_secs}s →")),
+                        )
                         .on_hover_text("Expand active segment forward")
                         .clicked()
+                        && let Some((start_ms, end_ms)) = next_right
                     {
-                        let end_ms = seg_end
-                            .saturating_add(app.settings.expand_delta_ms)
-                            .min(duration_ms);
-                        let start_ms = seg_end.saturating_sub(1_000).max(seg_start);
-                        if end_ms > start_ms {
-                            let label = format!("Expand +{}s", expand_secs);
-                            app.spawn_chunk_download_for_active_video(
-                                start_ms, end_ms, true, None, label,
-                            );
-                        }
+                        let label = format!("Expand +{}s", expand_secs);
+                        app.spawn_chunk_download_for_active_video(
+                            start_ms, end_ms, true, None, label,
+                        );
                     }
 
-                    let can_expand_left = seg_start > 0;
                     if ui
-                        .add_enabled(can_expand_left, egui::Button::new(format!("← -{expand_secs}s")))
+                        .add_enabled(
+                            next_left.is_some(),
+                            egui::Button::new(format!("← -{expand_secs}s")),
+                        )
                         .on_hover_text("Expand active segment backward")
                         .clicked()
+                        && let Some((start_ms, end_ms)) = next_left
                     {
-                        let start_ms = seg_start.saturating_sub(app.settings.expand_delta_ms);
-                        let end_ms = seg_start.saturating_add(1_000).min(seg_end);
-                        if end_ms > start_ms {
-                            let label = format!("Expand -{}s", expand_secs);
-                            app.spawn_chunk_download_for_active_video(
-                                start_ms, end_ms, true, None, label,
-                            );
-                        }
+                        let label = format!("Expand -{}s", expand_secs);
+                        app.spawn_chunk_download_for_active_video(
+                            start_ms, end_ms, true, None, label,
+                        );
                     }
                 });
             }

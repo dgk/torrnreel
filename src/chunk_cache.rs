@@ -130,6 +130,64 @@ pub fn compute_point_window(
     (start, end)
 }
 
+fn merged_frontier_for_segment(
+    segments: &[SegmentRecord],
+    active_chunks: &[(u64, u64)],
+    seg_start_ms: u64,
+    seg_end_ms: u64,
+) -> (u64, u64) {
+    let mut ranges: Vec<(u64, u64)> =
+        Vec::with_capacity(segments.len() + active_chunks.len() + 1);
+    ranges.push((seg_start_ms, seg_end_ms));
+    ranges.extend(segments.iter().map(|s| (s.start_ms, s.end_ms)));
+    ranges.extend_from_slice(active_chunks);
+    merge_ranges(&ranges)
+        .into_iter()
+        .find(|&(s, e)| s <= seg_start_ms && seg_end_ms <= e)
+        .unwrap_or((seg_start_ms, seg_end_ms))
+}
+
+/// Computes the next forward expansion `[start_ms, end_ms]` beyond both `segments` and `active_chunks`.
+pub fn compute_next_expand_right(
+    segments: &[SegmentRecord],
+    active_chunks: &[(u64, u64)],
+    seg_start_ms: u64,
+    seg_end_ms: u64,
+    duration_ms: u64,
+    delta_ms: u64,
+) -> Option<(u64, u64)> {
+    if duration_ms == 0 || seg_end_ms <= seg_start_ms {
+        return None;
+    }
+    let (_, frontier_end) = merged_frontier_for_segment(segments, active_chunks, seg_start_ms, seg_end_ms);
+    if frontier_end >= duration_ms {
+        return None;
+    }
+    let end_ms = frontier_end.saturating_add(delta_ms).min(duration_ms);
+    let start_ms = frontier_end.saturating_sub(1_000).max(seg_start_ms);
+    (end_ms > start_ms).then_some((start_ms, end_ms))
+}
+
+/// Computes the next backward expansion `[start_ms, end_ms]` before both `segments` and `active_chunks`.
+pub fn compute_next_expand_left(
+    segments: &[SegmentRecord],
+    active_chunks: &[(u64, u64)],
+    seg_start_ms: u64,
+    seg_end_ms: u64,
+    delta_ms: u64,
+) -> Option<(u64, u64)> {
+    if seg_end_ms <= seg_start_ms {
+        return None;
+    }
+    let (frontier_start, _) = merged_frontier_for_segment(segments, active_chunks, seg_start_ms, seg_end_ms);
+    if frontier_start == 0 {
+        return None;
+    }
+    let start_ms = frontier_start.saturating_sub(delta_ms);
+    let end_ms = frontier_start.saturating_add(1_000).min(seg_end_ms);
+    (end_ms > start_ms).then_some((start_ms, end_ms))
+}
+
 /// Probes container duration, best video stream geometry/FPS, and all audio tracks.
 pub fn probe_video(input: &str) -> Result<VideoProbe> {
     crate::init_media()?;
@@ -1432,6 +1490,36 @@ mod tests {
             (105_000, 120_000)
         );
         assert_eq!(compute_point_window(5_000, 0, 15_000, 30_000), (0, 0));
+    }
+
+    #[test]
+    fn expand_right_and_left_advance_past_active_downloading_chunks() {
+        let segs = vec![SegmentRecord {
+            id: "s1".into(),
+            start_ms: 100_000,
+            end_ms: 145_000,
+            file_name: "seg.mkv".into(),
+        }];
+        let duration_ms = 300_000;
+        let delta_ms = 30_000;
+
+        let r1 = compute_next_expand_right(&segs, &[], 100_000, 145_000, duration_ms, delta_ms).unwrap();
+        assert_eq!(r1, (144_000, 175_000));
+
+        // Second click while `r1` is still downloading advances to `174_000..205_000` instead of duplicating `r1`.
+        let r2 = compute_next_expand_right(&segs, &[r1], 100_000, 145_000, duration_ms, delta_ms).unwrap();
+        assert_eq!(r2, (174_000, 205_000));
+
+        // Clicking when active chunk already reaches duration returns None.
+        assert!(compute_next_expand_right(&segs, &[(144_000, duration_ms)], 100_000, 145_000, duration_ms, delta_ms).is_none());
+
+        let l1 = compute_next_expand_left(&segs, &[], 100_000, 145_000, delta_ms).unwrap();
+        assert_eq!(l1, (70_000, 101_000));
+
+        let l2 = compute_next_expand_left(&segs, &[l1], 100_000, 145_000, delta_ms).unwrap();
+        assert_eq!(l2, (40_000, 71_000));
+
+        assert!(compute_next_expand_left(&segs, &[(0, 101_000)], 100_000, 145_000, delta_ms).is_none());
     }
 
     #[test]

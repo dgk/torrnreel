@@ -168,6 +168,34 @@ pub fn should_auto_select_embedded_subtitle(
         && video.selected_embedded_subtitle_index.is_none()
 }
 
+/// Returns `true` if `active_downloads` already has a chunk download for `(info_hash, file_id)`
+/// covering `[start_ms, end_ms]` with compatible auto-open semantics.
+pub fn has_covering_active_chunk(
+    active_downloads: &[ActiveDownloadTask],
+    info_hash: &str,
+    file_id: usize,
+    start_ms: u64,
+    end_ms: u64,
+    open_when_ready: bool,
+) -> bool {
+    active_downloads.iter().any(|task| {
+        task.info_hash == info_hash
+            && task.file_id == file_id
+            && match task.kind {
+                DownloadKind::Chunk {
+                    start_ms: active_s,
+                    end_ms: active_e,
+                    open_when_ready: active_open,
+                } => {
+                    active_s <= start_ms
+                        && end_ms <= active_e
+                        && (!open_when_ready || active_open)
+                }
+                DownloadKind::FullVideo => false,
+            }
+    })
+}
+
 enum AppAsyncEvent {
     TorrentOpened {
         opened: OpenedTorrent,
@@ -1023,7 +1051,29 @@ impl TorrNReelApp {
         });
     }
 
-    /// Starts a parallel chunk download for the currently active video.
+    /// Returns active chunk `[start_ms, end_ms]` ranges currently downloading for the active video.
+    pub fn active_chunk_ranges_for_active_video(&self) -> Vec<(u64, u64)> {
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return Vec::new();
+        };
+        self.active_downloads
+            .iter()
+            .filter_map(|task| {
+                if task.info_hash == opened.info_hash
+                    && task.file_id == file_id
+                    && let DownloadKind::Chunk {
+                        start_ms, end_ms, ..
+                    } = task.kind
+                {
+                    Some((start_ms, end_ms))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Starts a parallel chunk download for the currently active video, skipping duplicate covering chunks.
     pub fn spawn_chunk_download_for_active_video(
         &mut self,
         start_ms: u64,
@@ -1039,6 +1089,16 @@ impl TorrNReelApp {
             return;
         }
         let info_hash = opened.info_hash.clone();
+        if has_covering_active_chunk(
+            &self.active_downloads,
+            &info_hash,
+            file_id,
+            start_ms,
+            end_ms,
+            open_when_ready,
+        ) {
+            return;
+        }
         let req = ChunkDownloadRequest {
             info_hash: info_hash.clone(),
             file_id,
@@ -2203,12 +2263,14 @@ fn sync_opened_torrent_to_store(
 mod tests {
     use super::{
         SavedClipOpenPlan, Screen, SubtitleSource, await_pending_closes, back_screen_from_player,
-        initial_screen_for_video_count, plan_saved_clip_open, selected_subtitle_source,
-        should_apply_loaded_subtitles, should_auto_select_embedded_subtitle,
-        should_auto_open_completed_task, should_auto_open_segment, sync_opened_torrent_to_store,
+        has_covering_active_chunk, initial_screen_for_video_count, plan_saved_clip_open,
+        selected_subtitle_source, should_apply_loaded_subtitles,
+        should_auto_select_embedded_subtitle, should_auto_open_completed_task,
+        should_auto_open_segment, sync_opened_torrent_to_store,
     };
     use crate::model::{
-        ClipRecord, FileKind, SegmentRecord, TorrentFileInfo, TorrentSource, VideoFileState,
+        ActiveDownloadTask, ClipRecord, DownloadKind, DownloadStatus, FileKind, SegmentRecord,
+        TorrentFileInfo, TorrentSource, VideoFileState,
     };
     use crate::project_store::ProjectStore;
     use crate::torrent_engine::{OpenedTorrent, TorrentEngine, TorrentEngineOptions};
@@ -2438,6 +2500,27 @@ mod tests {
         video.selected_embedded_subtitle_index = Some(1);
         assert_eq!(selected_subtitle_source(&video), Some(SubtitleSource::Embedded(1)));
         assert!(!should_auto_select_embedded_subtitle(&video, false, &probe));
+    }
+
+    #[test]
+    fn duplicate_covering_active_chunk_download_is_skipped() {
+        let tasks = vec![ActiveDownloadTask {
+            task_id: "t1".into(),
+            info_hash: "abc".into(),
+            file_id: 0,
+            label: "Chunk".into(),
+            kind: DownloadKind::Chunk {
+                start_ms: 10_000,
+                end_ms: 40_000,
+                open_when_ready: false,
+            },
+            status: DownloadStatus::Running { progress: 0.5 },
+        }];
+        assert!(has_covering_active_chunk(&tasks, "abc", 0, 10_000, 40_000, false));
+        assert!(has_covering_active_chunk(&tasks, "abc", 0, 15_000, 35_000, false));
+        // Extending beyond active range or targeting a different video is allowed.
+        assert!(!has_covering_active_chunk(&tasks, "abc", 0, 39_000, 70_000, false));
+        assert!(!has_covering_active_chunk(&tasks, "abc", 1, 10_000, 40_000, false));
     }
 
     #[tokio::test]
