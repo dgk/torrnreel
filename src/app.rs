@@ -10,11 +10,13 @@ use crate::subtitle_index::{self, SubtitleCue};
 use crate::torrent_engine::{ChunkDownloadRequest, EngineEvent, OpenedTorrent, TorrentEngine};
 use crate::ui::{
     self, SettingsDraft,
+    files_view::FilesUiState,
+    library_view::LibraryUiState,
     player_view::{MarkerTarget, PlayerUiState},
 };
 use chrono::Utc;
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -258,7 +260,8 @@ pub struct TorrNReelApp {
     pub library: Vec<TorrentEntry>,
     pub cache_bytes_by_hash: HashMap<String, u64>,
     pub magnet_input: String,
-    pub delete_cache_on_remove: HashSet<String>,
+    pub library_ui: LibraryUiState,
+    pub files_ui: FilesUiState,
     pub opening_torrent: Option<String>,
     pub opened_torrent: Option<OpenedTorrent>,
     pub torrent_state: Option<TorrentState>,
@@ -328,7 +331,8 @@ impl TorrNReelApp {
             library,
             cache_bytes_by_hash,
             magnet_input: String::new(),
-            delete_cache_on_remove: HashSet::new(),
+            library_ui: LibraryUiState::default(),
+            files_ui: FilesUiState::default(),
             opening_torrent: None,
             opened_torrent: None,
             torrent_state: None,
@@ -418,7 +422,8 @@ impl TorrNReelApp {
             return;
         }
         self.banner_error = None;
-        self.opening_torrent = Some("Resolving magnet metadata...".to_string());
+        self.opening_torrent =
+            Some(ui::i18n::tr(self.settings.language).resolving_magnet.to_string());
         self.spawn_open_source(TorrentSource::Magnet { uri: trimmed });
     }
 
@@ -526,8 +531,6 @@ impl TorrNReelApp {
             .into_iter()
             .collect();
 
-        self.delete_cache_on_remove.remove(info_hash);
-        self.delete_cache_on_remove.remove(&hash);
         let _ = self.player.send(PlayerCommand::Unload);
 
         self.rt.spawn(async move {
@@ -585,6 +588,7 @@ impl TorrNReelApp {
         self.probing_video_id = None;
         self.probe_error = None;
         self.player_ui.reset_for_video();
+        self.files_ui = FilesUiState::default();
         self.texture = None;
         self.player_playing = false;
         self.player_position_ms = 0;
@@ -1904,6 +1908,8 @@ impl TorrNReelApp {
             } => {
                 self.opening_torrent = None;
                 self.magnet_input.clear();
+                self.library_ui.pending_remove_hash = None;
+                self.files_ui = FilesUiState::default();
                 self.library = library;
                 self.cache_bytes_by_hash = cache_bytes;
 

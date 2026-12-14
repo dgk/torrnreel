@@ -199,25 +199,42 @@ pub fn app_header_bar(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(back) = back_label
-                    && ghost_button(ui, true, back).clicked()
-                {
-                    response.back_clicked = true;
-                }
-                ui.label(
-                    egui::RichText::new(title)
-                        .heading()
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
+            let row_height = ui.spacing().interact_size.y.max(28.0);
+            egui::Sides::new()
+                .shrink_left()
+                .truncate()
+                .height(row_height)
+                .show(
+                    ui,
+                    |ui| {
+                        if let Some(back) = back_label {
+                            let prev_wrap = ui.style().wrap_mode;
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ghost_button(ui, true, back).clicked() {
+                                response.back_clicked = true;
+                            }
+                            ui.style_mut().wrap_mode = prev_wrap;
+                        }
+                        let title_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .heading()
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        if title.chars().count() > 40 {
+                            title_resp.on_hover_text(title);
+                        }
+                    },
+                    |ui| {
+                        if ghost_button(ui, true, settings_label).clicked() {
+                            response.settings_clicked = true;
+                        }
+                        add_right(ui);
+                    },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ghost_button(ui, true, settings_label).clicked() {
-                        response.settings_clicked = true;
-                    }
-                    add_right(ui);
-                });
-            });
         });
     response
 }
@@ -420,5 +437,26 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         assert_eq!(render(esc_input), ConfirmModalOutcome::Cancelled);
+    }
+
+    #[test]
+    fn app_header_bar_truncates_long_title_without_overflowing() {
+        let long_title = "Very.Long.Torrent.Name.With.Many.Segments.1080p.BluRay.REMUX.DTS-HD.MA.5.1-GROUP.".repeat(3);
+        run_ui_frame(|ui| {
+            let max_x = ui.available_rect_before_wrap().max.x;
+            let mut right_rect = egui::Rect::NOTHING;
+            let resp = app_header_bar(ui, &long_title, Some("← Library"), "Settings", |ui| {
+                badge(ui, "Peers: 12 • 4.50 MB/s", BadgeTone::Sky);
+                right_rect = ui.min_rect();
+            });
+            assert!(!resp.back_clicked);
+            assert!(!resp.settings_clicked);
+            assert!(
+                right_rect.max.x <= max_x + 1.0,
+                "right header widgets overflowed: {} > {}",
+                right_rect.max.x,
+                max_x
+            );
+        });
     }
 }
