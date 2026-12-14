@@ -38,8 +38,8 @@ const DEFAULT_SUBTITLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const FULL_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PROGRESS_EMIT_STEP: f32 = 0.005;
 const STREAM_KEEPALIVE_GRACE: Duration = Duration::from_millis(1_500);
-const STREAM_STALL_RECOVERY_AFTER: Duration = Duration::from_millis(2_000);
-const STREAM_RECOVERY_COOLDOWN: Duration = Duration::from_secs(2);
+const STREAM_STALL_RECOVERY_AFTER: Duration = Duration::from_secs(15);
+const STREAM_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct TorrentEngineOptions {
@@ -201,6 +201,56 @@ fn is_stream_file_finished(handle: &ManagedTorrent, file_id: usize) -> bool {
     current_file_have_bytes(handle, file_id) >= fi.len
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TorrentPeerActivity {
+    live: u32,
+    connecting: u32,
+    queued: u32,
+    not_needed: u32,
+}
+
+impl TorrentPeerActivity {
+    fn is_empty(self) -> bool {
+        self.live == 0 && self.connecting == 0 && self.queued == 0 && self.not_needed == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StallBaseline {
+    have_bytes: u64,
+    fetched_bytes: u64,
+}
+
+fn current_fetched_bytes(handle: &ManagedTorrent) -> u64 {
+    handle
+        .live()
+        .map(|l| l.stats_snapshot().fetched_bytes)
+        .unwrap_or(0)
+}
+
+fn live_peer_activity(handle: &ManagedTorrent) -> Option<TorrentPeerActivity> {
+    handle.live().map(|l| {
+        let peers = l.stats_snapshot().peer_stats;
+        TorrentPeerActivity {
+            live: peers.live,
+            connecting: peers.connecting,
+            queued: peers.queued,
+            not_needed: peers.not_needed,
+        }
+    })
+}
+
+fn should_trigger_stall_recovery(
+    baseline: StallBaseline,
+    current_have_bytes: u64,
+    current_fetched_bytes: u64,
+    connecting_peers: u32,
+) -> bool {
+    current_have_bytes <= baseline.have_bytes
+        && current_fetched_bytes == baseline.fetched_bytes
+        && connecting_peers == 0
+}
+
 fn should_recover_for_idle_stream(handle: &ManagedTorrent, file_id: usize) -> bool {
     let stats = handle.stats();
     matches!(stats.state, TorrentStatsState::Live)
@@ -210,7 +260,7 @@ fn should_recover_for_idle_stream(handle: &ManagedTorrent, file_id: usize) -> bo
 }
 
 impl StreamCoordinator {
-    async fn recover_torrent_locked(&self, hash: &str, handle: &Arc<ManagedTorrent>) {
+    async fn recover_torrent_locked(&self, hash: &str, handle: &Arc<ManagedTorrent>) -> bool {
         let within_cooldown = {
             let guard = self
                 .last_recovery_at
@@ -221,10 +271,10 @@ impl StreamCoordinator {
                 .is_some_and(|ts| ts.elapsed() < STREAM_RECOVERY_COOLDOWN)
         };
         if within_cooldown {
-            return;
+            return false;
         }
         if !matches!(handle.stats().state, TorrentStatsState::Live) || handle.is_paused() {
-            return;
+            return false;
         }
         if self.session.pause(handle).await.is_ok() {
             let _ = self.session.unpause(handle).await;
@@ -232,6 +282,40 @@ impl StreamCoordinator {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hash.to_string(), Instant::now());
+            return true;
+        }
+        false
+    }
+
+    async fn ensure_keepalive(&self, hash: &str, handle: &Arc<ManagedTorrent>, file_id: usize) {
+        let has_keepalive = self
+            .files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(hash.to_string(), file_id))
+            .is_some_and(|e| e.keepalive.is_some());
+        if has_keepalive
+            || is_stream_file_finished(handle, file_id)
+            || handle.is_paused()
+            || self.shutdown.is_cancelled()
+        {
+            return;
+        }
+        if let Ok(mut ka) = handle.clone().stream(file_id).await {
+            let _ = ka.seek(SeekFrom::End(0)).await;
+            let mut discarded = None;
+            {
+                let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = files.get_mut(&(hash.to_string(), file_id))
+                    && !self.shutdown.is_cancelled()
+                    && entry.keepalive.is_none()
+                {
+                    entry.keepalive = Some(Box::new(ka));
+                } else {
+                    discarded = Some(ka);
+                }
+            }
+            drop(discarded);
         }
     }
 
@@ -282,44 +366,31 @@ impl StreamCoordinator {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(hash);
             if still_open && !self.shutdown.is_cancelled() {
-                let has_keepalive = self
+                let had_keepalive = self
                     .files
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&(hash.to_string(), file_id))
                     .is_some_and(|e| e.keepalive.is_some());
+
+                // Open keepalive stream before any recovery so librqbit sets streams non-empty
+                // and wakes any not_needed peers without tearing down active peer state.
+                self.ensure_keepalive(hash, handle, file_id).await;
+
                 if needs_idle_recovery
-                    && !has_keepalive
+                    && !had_keepalive
                     && should_recover_for_idle_stream(handle, file_id)
+                    && live_peer_activity(handle).is_some_and(TorrentPeerActivity::is_empty)
+                    && self.recover_torrent_locked(hash, handle).await
                 {
-                    self.recover_torrent_locked(hash, handle).await;
-                }
-                let still_has_ka = self
-                    .files
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(hash.to_string(), file_id))
-                    .is_some_and(|e| e.keepalive.is_some());
-                if !still_has_ka
-                    && !is_stream_file_finished(handle, file_id)
-                    && !handle.is_paused()
-                    && !self.shutdown.is_cancelled()
-                    && let Ok(mut ka) = handle.clone().stream(file_id).await
-                {
-                    let _ = ka.seek(SeekFrom::End(0)).await;
-                    let mut discarded = None;
-                    {
+                    let dropped = {
                         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = files.get_mut(&(hash.to_string(), file_id))
-                            && !self.shutdown.is_cancelled()
-                            && entry.keepalive.is_none()
-                        {
-                            entry.keepalive = Some(Box::new(ka));
-                        } else {
-                            discarded = Some(ka);
-                        }
-                    }
-                    drop(discarded);
+                        files
+                            .get_mut(&(hash.to_string(), file_id))
+                            .and_then(|e| e.keepalive.take())
+                    };
+                    drop(dropped);
+                    self.ensure_keepalive(hash, handle, file_id).await;
                 }
             }
         }
@@ -436,7 +507,7 @@ struct TrackedMediaStream {
     handle: Arc<ManagedTorrent>,
     _activity: StreamActivityGuard,
     stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    stall_baseline_bytes: Option<u64>,
+    stall_baseline: Option<StallBaseline>,
     recovery_fut: Option<BoxFuture<'static, ()>>,
 }
 
@@ -451,7 +522,7 @@ impl AsyncRead for TrackedMediaStream {
                 Poll::Ready(()) => {
                     self.recovery_fut = None;
                     self.stall_sleep = None;
-                    self.stall_baseline_bytes = None;
+                    self.stall_baseline = None;
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -460,17 +531,20 @@ impl AsyncRead for TrackedMediaStream {
         match Pin::new(&mut *self.inner).poll_read(cx, buf) {
             Poll::Ready(res) => {
                 self.stall_sleep = None;
-                self.stall_baseline_bytes = None;
+                self.stall_baseline = None;
                 Poll::Ready(res)
             }
             Poll::Pending => {
                 if !self.handle.is_paused() && !is_stream_file_finished(&self.handle, self.file_id)
                 {
-                    let baseline = match self.stall_baseline_bytes {
+                    let baseline = match self.stall_baseline {
                         Some(b) => b,
                         None => {
-                            let b = current_file_have_bytes(&self.handle, self.file_id);
-                            self.stall_baseline_bytes = Some(b);
+                            let b = StallBaseline {
+                                have_bytes: current_file_have_bytes(&self.handle, self.file_id),
+                                fetched_bytes: current_fetched_bytes(&self.handle),
+                            };
+                            self.stall_baseline = Some(b);
                             b
                         }
                     };
@@ -478,10 +552,18 @@ impl AsyncRead for TrackedMediaStream {
                         .stall_sleep
                         .get_or_insert_with(|| Box::pin(tokio::time::sleep(STREAM_STALL_RECOVERY_AFTER)));
                     if sleep.as_mut().poll(cx).is_ready() {
-                        let current = current_file_have_bytes(&self.handle, self.file_id);
+                        let current_have = current_file_have_bytes(&self.handle, self.file_id);
+                        let current_fetched = current_fetched_bytes(&self.handle);
+                        let connecting_peers =
+                            live_peer_activity(&self.handle).map_or(0, |p| p.connecting);
                         self.stall_sleep = None;
-                        self.stall_baseline_bytes = None;
-                        if current <= baseline {
+                        if should_trigger_stall_recovery(
+                            baseline,
+                            current_have,
+                            current_fetched,
+                            connecting_peers,
+                        ) {
+                            self.stall_baseline = None;
                             let coordinator = Arc::clone(&self.coordinator);
                             let hash = self.hash.clone();
                             let handle = Arc::clone(&self.handle);
@@ -497,9 +579,16 @@ impl AsyncRead for TrackedMediaStream {
                                 cx.waker().wake_by_ref();
                             }
                         } else {
+                            self.stall_baseline = Some(StallBaseline {
+                                have_bytes: current_have,
+                                fetched_bytes: current_fetched,
+                            });
                             cx.waker().wake_by_ref();
                         }
                     }
+                } else {
+                    self.stall_sleep = None;
+                    self.stall_baseline = None;
                 }
                 Poll::Pending
             }
@@ -569,7 +658,7 @@ impl MediaStreamSource for LibrqbitStreamSource {
                     handle,
                     _activity: activity,
                     stall_sleep: None,
-                    stall_baseline_bytes: None,
+                    stall_baseline: None,
                     recovery_fut: None,
                 }),
                 None => Box::new(stream),
@@ -3882,5 +3971,45 @@ mod tests {
 
         engine.stop_full_download(&opened.info_hash, video_id).await.unwrap();
         engine.shutdown().await;
+    }
+
+    #[test]
+    fn should_trigger_stall_recovery_tracks_fetched_bytes_and_connecting_peers() {
+        let baseline = StallBaseline {
+            have_bytes: 0,
+            fetched_bytes: 512 * 1024,
+        };
+
+        // Active multi-MB piece download: fetched_bytes advances while have_bytes is still 0.
+        assert!(!should_trigger_stall_recovery(
+            baseline,
+            0,
+            1_536 * 1024,
+            0,
+        ));
+
+        // Completed piece progress also prevents stall recovery.
+        assert!(!should_trigger_stall_recovery(
+            baseline,
+            4 * 1024 * 1024,
+            512 * 1024,
+            0,
+        ));
+
+        // Peers actively connecting/handshaking must not be disconnected.
+        assert!(!should_trigger_stall_recovery(
+            baseline,
+            0,
+            512 * 1024,
+            2,
+        ));
+
+        // Both have_bytes and fetched_bytes stalled with connecting == 0 triggers recovery.
+        assert!(should_trigger_stall_recovery(
+            baseline,
+            0,
+            512 * 1024,
+            0,
+        ));
     }
 }
