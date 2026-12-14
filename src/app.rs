@@ -12,7 +12,7 @@ use crate::ui::{
     self, SettingsDraft,
     files_view::FilesUiState,
     library_view::LibraryUiState,
-    player_view::{MarkerTarget, PlayerUiState},
+    player_view::{MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position},
 };
 use chrono::Utc;
 use eframe::egui;
@@ -1271,6 +1271,7 @@ impl TorrNReelApp {
 
     /// Loads a saved clip into the editor and switches/downloads its covering segment.
     pub fn open_saved_clip(&mut self, info_hash: &str, file_id: usize, clip: &ClipRecord) {
+        self.stop_clip_preview();
         self.player_ui.editing_clip_id = Some(clip.id.clone());
         self.player_ui.clip_title = clip.title.clone();
         self.player_ui.clip_start_ms = clip.start_ms;
@@ -1364,6 +1365,7 @@ impl TorrNReelApp {
         is_user_switch: bool,
     ) {
         self.user_switched_manually = is_user_switch;
+        self.stop_clip_preview();
         self.active_segment_id = Some(segment_id.clone());
         let track_seg_id = (segment_id != FULL_DOWNLOAD_SEGMENT_ID).then_some(segment_id);
         self.engine
@@ -1398,6 +1400,7 @@ impl TorrNReelApp {
             return;
         }
         if self.player_playing {
+            self.stop_clip_preview();
             let _ = self.player.send(PlayerCommand::Pause);
         } else {
             let _ = self.player.send(PlayerCommand::Play);
@@ -1419,17 +1422,49 @@ impl TorrNReelApp {
 
     /// Seeks playback to a global timestamp in milliseconds.
     pub fn seek_global(&mut self, global_ms: u64) {
+        self.stop_clip_preview();
         self.player_position_ms = global_ms;
         let _ = self.player.send(PlayerCommand::SeekGlobal(global_ms));
     }
 
     /// Steps one frame forward (`+1`) or backward (`-1`) for the specified clip marker.
     pub fn step_marker_frame(&mut self, target: MarkerTarget, target_ms: u64, delta_frames: i32) {
+        self.stop_clip_preview();
         self.player_ui.pending_step_target = Some(target);
         let _ = self.player.send(PlayerCommand::StepFrame {
             target_ms,
             delta_frames,
         });
+    }
+
+    /// Steps the main playhead by `delta_frames` without mutating clip In/Out markers.
+    pub fn step_playhead_frame(&mut self, delta_frames: i32) {
+        self.player_ui.pending_step_target = None;
+        self.stop_clip_preview();
+        let _ = self.player.send(PlayerCommand::StepFrame {
+            target_ms: self.player_position_ms,
+            delta_frames,
+        });
+    }
+
+    /// Starts clip In-to-Out preview playback when `[clip_start_ms, clip_end_ms]` is valid inside the active segment.
+    pub fn start_clip_preview(&mut self) {
+        let Some((seg_start, seg_end)) = self.active_segment_bounds() else {
+            return;
+        };
+        let start_ms = self.player_ui.clip_start_ms;
+        let end_ms = self.player_ui.clip_end_ms;
+        if end_ms <= start_ms || start_ms < seg_start || end_ms > seg_end {
+            return;
+        }
+        self.seek_global(start_ms);
+        self.player_ui.preview_playing = true;
+        let _ = self.player.send(PlayerCommand::Play);
+    }
+
+    /// Clears clip In-to-Out preview playback mode.
+    pub fn stop_clip_preview(&mut self) {
+        self.player_ui.preview_playing = false;
     }
 
     /// Creates or updates the active `ClipRecord` and persists `state.json` and `library.json`.
@@ -1523,6 +1558,7 @@ impl TorrNReelApp {
         if self.player_ui.editing_clip_id.as_deref() == Some(clip_id) {
             self.player_ui.editing_clip_id = None;
         }
+        self.stop_clip_preview();
         self.exporting_clips.remove(clip_id);
         self.persist_video_clips(&info_hash, file_id, updated_clips, total_clip_count);
     }
@@ -1807,9 +1843,12 @@ impl TorrNReelApp {
                         if outcome.currently_open_was_absorbed {
                             self.player_ui
                                 .init_markers_if_unset(outcome.segment.start_ms, outcome.segment.end_ms);
-                        } else if self.player_ui.editing_clip_id.is_none() {
-                            self.player_ui
-                                .ensure_markers_within_or_reset(outcome.segment.start_ms, outcome.segment.end_ms);
+                        } else {
+                            self.stop_clip_preview();
+                            if self.player_ui.editing_clip_id.is_none() {
+                                self.player_ui
+                                    .ensure_markers_within_or_reset(outcome.segment.start_ms, outcome.segment.end_ms);
+                            }
                         }
 
                         self.active_segment_id = Some(outcome.segment.id.clone());
@@ -2086,6 +2125,30 @@ impl TorrNReelApp {
         }
     }
 
+    fn handle_player_position(&mut self, pos_ms: u64) {
+        self.player_position_ms = pos_ms;
+        match apply_preview_position(
+            self.player_ui.preview_playing,
+            self.player_ui.preview_loop,
+            pos_ms,
+            self.player_ui.clip_start_ms,
+            self.player_ui.clip_end_ms,
+        ) {
+            PreviewAction::None => {}
+            PreviewAction::LoopTo(start) => {
+                self.seek_global(start);
+                self.player_ui.preview_playing = true;
+            }
+            PreviewAction::PauseAt(end) => {
+                self.stop_clip_preview();
+                let _ = self.player.send(PlayerCommand::Pause);
+                let _ = self.player.send(PlayerCommand::SeekGlobal(end));
+                self.player_position_ms = end;
+            }
+        }
+        self.cleanup_pending_deletes();
+    }
+
     fn handle_player_event(&mut self, ctx: &egui::Context, ev: PlayerEvent) {
         match ev {
             PlayerEvent::FrameReady {
@@ -2113,12 +2176,10 @@ impl TorrNReelApp {
                         }
                     }
                 }
-                self.player_position_ms = global_ms;
-                self.cleanup_pending_deletes();
+                self.handle_player_position(global_ms);
             }
             PlayerEvent::PositionUpdated(ms) => {
-                self.player_position_ms = ms;
-                self.cleanup_pending_deletes();
+                self.handle_player_position(ms);
             }
             PlayerEvent::PlaybackStateChanged { playing } => {
                 self.player_playing = playing;
@@ -2126,11 +2187,14 @@ impl TorrNReelApp {
             }
             PlayerEvent::StepFrameResult { landed_ms, .. } => {
                 self.player_position_ms = landed_ms;
-                let bounds = self.active_segment_bounds();
-                self.player_ui.apply_step_frame_result(landed_ms, bounds);
+                if self.player_ui.pending_step_target.is_some() {
+                    let bounds = self.active_segment_bounds();
+                    self.player_ui.apply_step_frame_result(landed_ms, bounds);
+                }
             }
             PlayerEvent::Error(msg) => {
                 self.player_ui.pending_step_target = None;
+                self.stop_clip_preview();
                 self.banner_error = Some(msg);
                 self.cleanup_pending_deletes();
             }

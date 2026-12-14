@@ -19,6 +19,93 @@ pub enum MarkerTarget {
     End,
 }
 
+/// Decision returned by [`apply_preview_position`] while clip In-to-Out preview is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    None,
+    LoopTo(u64),
+    PauseAt(u64),
+}
+
+/// Parses a timecode string (`HH:MM:SS(.mmm)`, `MM:SS(.mmm)`, or `SS(.mmm)`) into milliseconds.
+pub fn parse_timecode_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (int_part, ms_part) = match trimmed.split_once('.') {
+        Some((int_s, frac_s)) => {
+            if frac_s.is_empty()
+                || frac_s.len() > 3
+                || !frac_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let frac_val: u64 = frac_s.parse().ok()?;
+            let scale = match frac_s.len() {
+                1 => 100,
+                2 => 10,
+                3 => 1,
+                _ => return None,
+            };
+            (int_s, frac_val * scale)
+        }
+        None => (trimmed, 0),
+    };
+
+    let parts: Vec<&str> = int_part.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[idx] = part.parse().ok()?;
+    }
+
+    let total_secs = match parts.len() {
+        1 => nums[0],
+        2 => {
+            if nums[1] >= 60 {
+                return None;
+            }
+            nums[0].checked_mul(60)?.checked_add(nums[1])?
+        }
+        3 => {
+            if nums[1] >= 60 || nums[2] >= 60 {
+                return None;
+            }
+            nums[0]
+                .checked_mul(3600)?
+                .checked_add(nums[1].checked_mul(60)?)?
+                .checked_add(nums[2])?
+        }
+        _ => return None,
+    };
+
+    total_secs.checked_mul(1000)?.checked_add(ms_part)
+}
+
+/// Evaluates clip In-to-Out preview behavior at `pos_ms`.
+pub fn apply_preview_position(
+    preview_playing: bool,
+    preview_loop: bool,
+    pos_ms: u64,
+    clip_start_ms: u64,
+    clip_end_ms: u64,
+) -> PreviewAction {
+    if !preview_playing || clip_end_ms <= clip_start_ms || pos_ms < clip_end_ms {
+        return PreviewAction::None;
+    }
+    if preview_loop {
+        PreviewAction::LoopTo(clip_start_ms)
+    } else {
+        PreviewAction::PauseAt(clip_end_ms)
+    }
+}
+
 /// Ephemeral UI state owned by Level 3 `PlayerView`.
 #[derive(Debug, Default)]
 pub struct PlayerUiState {
@@ -32,6 +119,12 @@ pub struct PlayerUiState {
     pub timeline_drag_anchor_ms: Option<u64>,
     pub timeline_drag_current_ms: Option<u64>,
     pub context_chunk_task: Option<(String, String)>,
+    pub preview_playing: bool,
+    pub preview_loop: bool,
+    pub local_view_start_ms: u64,
+    pub local_view_end_ms: u64,
+    pub editing_timecode: Option<MarkerTarget>,
+    pub timecode_input: String,
 }
 
 impl PlayerUiState {
@@ -47,6 +140,12 @@ impl PlayerUiState {
         self.timeline_drag_anchor_ms = None;
         self.timeline_drag_current_ms = None;
         self.context_chunk_task = None;
+        self.preview_playing = false;
+        self.preview_loop = false;
+        self.local_view_start_ms = 0;
+        self.local_view_end_ms = 0;
+        self.editing_timecode = None;
+        self.timecode_input.clear();
     }
 
     /// Applies a `StepFrameResult::landed_ms` to the marker that requested the frame step.
@@ -1798,8 +1897,8 @@ fn reveal_file_in_file_manager(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MarkerTarget, PlayerUiState, clamp_selection_range, ms_to_timeline_x,
-        sanitize_clip_filename, timeline_x_to_ms,
+        MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position, clamp_selection_range,
+        ms_to_timeline_x, parse_timecode_ms, sanitize_clip_filename, timeline_x_to_ms,
     };
 
     #[test]
@@ -1892,5 +1991,56 @@ mod tests {
             (119_000, 120_000)
         );
         assert_eq!(clamp_selection_range(100, 200, 0, 1_000), (0, 0));
+    }
+
+    #[test]
+    fn parse_timecode_ms_accepts_hms_ms_and_seconds() {
+        assert_eq!(parse_timecode_ms("01:02:03.450"), Some(3_723_450));
+        assert_eq!(parse_timecode_ms("02:03.500"), Some(123_500));
+        assert_eq!(parse_timecode_ms("02:03"), Some(123_000));
+        assert_eq!(parse_timecode_ms("45.25"), Some(45_250));
+        assert_eq!(parse_timecode_ms("12"), Some(12_000));
+        assert_eq!(parse_timecode_ms("bad"), None);
+        assert_eq!(parse_timecode_ms("00:75:00"), None);
+    }
+
+    #[test]
+    fn apply_preview_position_loops_or_pauses_at_out() {
+        assert_eq!(
+            apply_preview_position(true, false, 14_999, 10_000, 15_000),
+            PreviewAction::None
+        );
+        assert_eq!(
+            apply_preview_position(true, false, 15_000, 10_000, 15_000),
+            PreviewAction::PauseAt(15_000)
+        );
+        assert_eq!(
+            apply_preview_position(true, true, 15_020, 10_000, 15_000),
+            PreviewAction::LoopTo(10_000)
+        );
+        assert_eq!(
+            apply_preview_position(false, true, 15_020, 10_000, 15_000),
+            PreviewAction::None
+        );
+    }
+
+    #[test]
+    fn player_ui_state_reset_for_video_clears_preview_and_timecode_fields() {
+        let mut state = PlayerUiState {
+            preview_playing: true,
+            preview_loop: true,
+            local_view_start_ms: 1_000,
+            local_view_end_ms: 9_000,
+            editing_timecode: Some(MarkerTarget::Start),
+            timecode_input: "00:01:00.000".to_string(),
+            ..PlayerUiState::default()
+        };
+        state.reset_for_video();
+        assert!(!state.preview_playing);
+        assert!(!state.preview_loop);
+        assert_eq!(state.local_view_start_ms, 0);
+        assert_eq!(state.local_view_end_ms, 0);
+        assert_eq!(state.editing_timecode, None);
+        assert!(state.timecode_input.is_empty());
     }
 }
