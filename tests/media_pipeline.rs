@@ -10,6 +10,7 @@ use torrnreel::chunk_cache::{
     ChunkCacheError, fetch_range_to_mkv, is_range_covered, local_to_global_ms, probe_video,
     reconcile_and_rebuild_segments,
 };
+use torrnreel::clip_exporter::{ExportRequest, export_clip};
 use torrnreel::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
 use torrnreel::model::VideoFileState;
 
@@ -1411,6 +1412,277 @@ fn player_paused_load_then_play_advances_cleanly() {
     );
 
     player.shutdown();
+}
+
+fn mp4_top_level_atoms(path: &Path) -> Vec<String> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut atoms = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= bytes.len() {
+        let size32 = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as u64;
+        let fourcc = String::from_utf8_lossy(&bytes[offset + 4..offset + 8]).into_owned();
+        atoms.push(fourcc);
+        let box_size = if size32 == 1 {
+            if offset + 16 > bytes.len() {
+                break;
+            }
+            u64::from_be_bytes(bytes[offset + 8..offset + 16].try_into().unwrap())
+        } else if size32 == 0 {
+            (bytes.len() - offset) as u64
+        } else {
+            size32
+        };
+        if box_size < 8 {
+            break;
+        }
+        offset = offset.saturating_add(box_size as usize);
+    }
+    atoms
+}
+
+fn measure_exported_audio_hz(mp4_path: &Path) -> f64 {
+    let mut ictx = ffmpeg::format::input(mp4_path).unwrap();
+    let a_stream = ictx.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    let a_idx = a_stream.index();
+    let mut a_dec = ffmpeg::codec::context::Context::from_parameters(a_stream.parameters())
+        .unwrap()
+        .decoder()
+        .audio()
+        .unwrap();
+
+    let mut swr: Option<ffmpeg::software::resampling::Context> = None;
+    let mut mono_samples: Vec<f32> = Vec::new();
+    let mut frame = ffmpeg::frame::Audio::empty();
+
+    let mut drain_dec = |dec: &mut ffmpeg::decoder::Audio,
+                         swr: &mut Option<ffmpeg::software::resampling::Context>,
+                         out: &mut Vec<f32>| {
+        while dec.receive_frame(&mut frame).is_ok() {
+            if frame.samples() == 0 {
+                continue;
+            }
+            let src_layout = if frame.ch_layout().mask().is_some() {
+                frame.ch_layout()
+            } else {
+                ffmpeg::ChannelLayout::STEREO
+            };
+            let swr_ctx = swr.get_or_insert_with(|| {
+                ffmpeg::software::resampling::Context::get2(
+                    frame.format(),
+                    src_layout,
+                    frame.rate().max(1),
+                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                    ffmpeg::ChannelLayout::MONO,
+                    SAMPLE_RATE,
+                )
+                .unwrap()
+            });
+            let est_out = ((frame.samples() as u64 * u64::from(SAMPLE_RATE))
+                / u64::from(frame.rate().max(1)))
+            .saturating_add(128) as usize;
+            let mut resampled = ffmpeg::frame::Audio::new(
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                est_out,
+                ffmpeg::ChannelLayoutMask::MONO,
+            );
+            resampled.set_rate(SAMPLE_RATE);
+            swr_ctx.run(&frame, &mut resampled).unwrap();
+            let n = resampled.samples();
+            if n > 0 {
+                out.extend_from_slice(&resampled.plane::<f32>(0)[..n]);
+            }
+        }
+    };
+
+    for item in ictx.packets() {
+        let (_, pkt) = item.unwrap();
+        if pkt.stream() == a_idx && a_dec.send_packet(&pkt).is_ok() {
+            drain_dec(&mut a_dec, &mut swr, &mut mono_samples);
+        }
+    }
+    let _ = a_dec.send_eof();
+    drain_dec(&mut a_dec, &mut swr, &mut mono_samples);
+
+    let skip = (SAMPLE_RATE as usize) / 10;
+    let window = &mono_samples[skip.min(mono_samples.len())..];
+    let crossings = window
+        .windows(2)
+        .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+        .count();
+    let secs = window.len() as f64 / f64::from(SAMPLE_RATE);
+    crossings as f64 / secs
+}
+
+#[test]
+fn export_clip_selects_audio_tracks_and_writes_faststart_mp4() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    for (audio_ordinal, expected_hz_range, out_name) in [
+        (0usize, 390.0..=490.0, "clip_track0.mp4"),
+        (1usize, 820.0..=940.0, "clip_track1.mp4"),
+    ] {
+        let out_path = tmp.path().join(out_name);
+        let mut progress = Vec::new();
+        let produced = export_clip(
+            ExportRequest {
+                source_path: src_path.clone(),
+                segment_start_ms: 0,
+                clip_start_ms: 1_200,
+                clip_end_ms: 3_700,
+                audio_stream_index: audio_ordinal,
+                output_path: out_path.clone(),
+            },
+            |p| progress.push(p),
+        )
+        .unwrap();
+
+        assert_eq!(produced, out_path);
+        assert!(out_path.exists(), "exported MP4 missing for ordinal {audio_ordinal}");
+        assert_eq!(progress.last().copied(), Some(1.0));
+        assert!(progress.windows(2).all(|w| w[0] <= w[1] && w[1] <= 1.0));
+
+        let probe = probe_video(&out_path.to_string_lossy()).unwrap();
+        assert_eq!(probe.width, WIDTH);
+        assert_eq!(probe.height, HEIGHT);
+        assert_eq!(
+            probe.audio_tracks.len(),
+            1,
+            "expected exactly 1 audio track in exported mp4"
+        );
+        assert_eq!(probe.audio_tracks[0].codec, "aac");
+        assert!(
+            probe.duration_ms.abs_diff(2_500) <= 150,
+            "expected exported duration 2500ms +/- 150ms, got {}ms",
+            probe.duration_ms
+        );
+
+        let ictx = ffmpeg::format::input(&out_path).unwrap();
+        let v_stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(v_stream.parameters().id(), ffmpeg::codec::Id::H264);
+
+        let atoms = mp4_top_level_atoms(&out_path);
+        let moov_pos = atoms.iter().position(|a| a == "moov").expect("missing moov atom");
+        let mdat_pos = atoms.iter().position(|a| a == "mdat").expect("missing mdat atom");
+        assert!(
+            moov_pos < mdat_pos,
+            "expected movflags=+faststart (moov before mdat), atoms={atoms:?}"
+        );
+
+        let measured_hz = measure_exported_audio_hz(&out_path);
+        assert!(
+            expected_hz_range.contains(&measured_hz),
+            "ordinal {audio_ordinal}: expected audio ~{expected_hz_range:?} Hz, measured {measured_hz:.1} Hz"
+        );
+    }
+
+    for entry in std::fs::read_dir(tmp.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".tmp.mp4"), "leftover tmp file: {name}");
+    }
+}
+
+#[test]
+fn export_clip_from_offset_segment_and_cleanup_on_failure() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_path = tmp.path().join("synthetic.mkv");
+    generate_synthetic_mkv(&src_path).unwrap();
+
+    let seg_path = tmp.path().join("seg_offset.mkv");
+    let cancel = CancellationToken::new();
+    let (seg_start_ms, _) = fetch_range_to_mkv(
+        &src_path.to_string_lossy(),
+        &seg_path,
+        2_000,
+        5_500,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(seg_start_ms > 0, "expected non-zero segment_start_ms, got {seg_start_ms}");
+
+    let out_dir = tmp.path().join("exports");
+    let clip_path = out_dir.join("offset_clip.mp4");
+    let clip_start = seg_start_ms + 400;
+    let clip_end = seg_start_ms + 2_200;
+    export_clip(
+        ExportRequest {
+            source_path: seg_path.clone(),
+            segment_start_ms: seg_start_ms,
+            clip_start_ms: clip_start,
+            clip_end_ms: clip_end,
+            audio_stream_index: 1,
+            output_path: clip_path.clone(),
+        },
+        |_| {},
+    )
+    .unwrap();
+
+    let probe = probe_video(&clip_path.to_string_lossy()).unwrap();
+    assert_eq!(probe.audio_tracks.len(), 1);
+    assert_eq!(probe.audio_tracks[0].codec, "aac");
+    assert!(
+        probe.duration_ms.abs_diff(1_800) <= 150,
+        "expected 1800ms +/- 150ms, got {}ms",
+        probe.duration_ms
+    );
+    let measured_hz = measure_exported_audio_hz(&clip_path);
+    assert!(
+        (820.0..=940.0).contains(&measured_hz),
+        "expected ~880Hz on ordinal 1 from offset segment, measured {measured_hz:.1} Hz"
+    );
+
+    // Invalid range & missing source must fail without leaving .tmp.mp4 files
+    let bad_out = out_dir.join("should_fail.mp4");
+    assert!(
+        export_clip(
+            ExportRequest {
+                source_path: seg_path.clone(),
+                segment_start_ms: seg_start_ms,
+                clip_start_ms: clip_end,
+                clip_end_ms: clip_start,
+                audio_stream_index: 0,
+                output_path: bad_out.clone(),
+            },
+            |_| {},
+        )
+        .is_err()
+    );
+    assert!(
+        export_clip(
+            ExportRequest {
+                source_path: seg_path,
+                segment_start_ms: seg_start_ms,
+                clip_start_ms: seg_start_ms.saturating_sub(100),
+                clip_end_ms: clip_end,
+                audio_stream_index: 0,
+                output_path: bad_out.clone(),
+            },
+            |_| {},
+        )
+        .is_err()
+    );
+    assert!(
+        export_clip(
+            ExportRequest {
+                source_path: tmp.path().join("missing.mkv"),
+                segment_start_ms: 0,
+                clip_start_ms: 0,
+                clip_end_ms: 1_000,
+                audio_stream_index: 0,
+                output_path: bad_out.clone(),
+            },
+            |_| {},
+        )
+        .is_err()
+    );
+    assert!(!bad_out.exists());
+
+    for entry in std::fs::read_dir(&out_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".tmp.mp4"), "leftover tmp file: {name}");
+    }
 }
 
 
