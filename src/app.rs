@@ -1,5 +1,6 @@
 use crate::chunk_cache;
 use crate::clip_exporter::{self, ExportRequest};
+use crate::clipboard;
 use crate::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
 use crate::model::{
     ActiveDownloadTask, AppSettings, ClipRecord, DownloadKind, DownloadStatus, SegmentRecord,
@@ -17,12 +18,88 @@ use crate::ui::{
 use chrono::Utc;
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
 pub const FULL_DOWNLOAD_SEGMENT_ID: &str = "__full_video__";
+
+/// Distinguishes background MP4 renders targeted at permanent export vs. clipboard cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportJobKind {
+    Export,
+    Clipboard,
+}
+
+/// Active background MP4 render state for a clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExportJobState {
+    pub kind: ExportJobKind,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardCopyPlan {
+    CopyExisting(PathBuf),
+    EncodeToCache(PathBuf),
+}
+
+/// Updates a clip's editable fields, preserving `exported_mp4_path` as outdated if parameters changed.
+fn update_clip_record_fields(
+    clip: &mut ClipRecord,
+    title: String,
+    start_ms: u64,
+    end_ms: u64,
+    audio_stream_index: usize,
+) -> bool {
+    let params_changed = clip.start_ms != start_ms
+        || clip.end_ms != end_ms
+        || clip.audio_stream_index != audio_stream_index;
+    clip.title = title;
+    clip.start_ms = start_ms;
+    clip.end_ms = end_ms;
+    clip.audio_stream_index = audio_stream_index;
+    if params_changed {
+        clip.export_outdated = clip.exported_mp4_path.is_some();
+        clip.copied_to_clipboard = false;
+    }
+    clip.updated_at = Utc::now();
+    params_changed
+}
+
+/// Records a completed permanent MP4 export and clears outdated/clipboard-cache flags.
+fn mark_clip_exported(clip: &mut ClipRecord, output_path: PathBuf) {
+    clip.exported_mp4_path = Some(output_path);
+    clip.export_outdated = false;
+    clip.copied_to_clipboard = false;
+    clip.updated_at = Utc::now();
+}
+
+/// Records that a clip now has an up-to-date MP4 rendered in the clipboard cache.
+fn mark_clip_copied_to_clipboard(clip: &mut ClipRecord) {
+    clip.copied_to_clipboard = true;
+    clip.updated_at = Utc::now();
+}
+
+/// Resolves whether a clipboard copy can reuse an existing MP4 or needs a background render.
+fn plan_clipboard_copy(
+    clip: &ClipRecord,
+    clipboard_cache_path: PathBuf,
+    file_exists: impl Fn(&Path) -> bool,
+) -> ClipboardCopyPlan {
+    if !clip.export_outdated
+        && let Some(exported) = &clip.exported_mp4_path
+        && file_exists(exported)
+    {
+        return ClipboardCopyPlan::CopyExisting(exported.clone());
+    }
+    if clip.copied_to_clipboard && file_exists(&clipboard_cache_path) {
+        return ClipboardCopyPlan::CopyExisting(clipboard_cache_path);
+    }
+    ClipboardCopyPlan::EncodeToCache(clipboard_cache_path)
+}
 
 /// Top-level 3-screen navigation enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +316,7 @@ enum AppAsyncEvent {
         progress: f32,
     },
     ExportFinished {
+        kind: ExportJobKind,
         info_hash: String,
         file_id: usize,
         clip_id: String,
@@ -286,7 +364,8 @@ pub struct TorrNReelApp {
     pub player_ui: PlayerUiState,
     pub pending_open_target_ms: Option<(String, u64)>,
     pub pending_segment_deletes: Vec<PathBuf>,
-    pub exporting_clips: HashMap<String, f32>,
+    pub exporting_clips: HashMap<String, ExportJobState>,
+    pub clipboard_toast: Option<(String, Instant)>,
     pub banner_error: Option<String>,
     pub settings_open: bool,
     pub settings: AppSettings,
@@ -358,6 +437,7 @@ impl TorrNReelApp {
             pending_open_target_ms: None,
             pending_segment_deletes: Vec::new(),
             exporting_clips: HashMap::new(),
+            clipboard_toast: None,
             banner_error: None,
             settings_open: false,
             settings,
@@ -592,6 +672,7 @@ impl TorrNReelApp {
         self.texture = None;
         self.player_playing = false;
         self.player_position_ms = 0;
+        self.clipboard_toast = None;
         self.cleanup_pending_deletes();
 
         if let Ok(library) = self.store.load_library() {
@@ -629,6 +710,7 @@ impl TorrNReelApp {
                 self.probe_error = None;
                 self.player_ui.reset_for_video();
                 self.texture = None;
+                self.clipboard_toast = None;
                 self.cleanup_pending_deletes();
                 self.screen = Screen::Files;
             }
@@ -660,6 +742,7 @@ impl TorrNReelApp {
         self.active_segments_missing_subtitles = false;
         self.probe_error = None;
         self.player_ui.reset_for_video();
+        self.clipboard_toast = None;
         self.screen = Screen::Player;
 
         let _ = self.player.send(PlayerCommand::SetAudioTrack(0));
@@ -1486,25 +1569,21 @@ impl TorrNReelApp {
         };
         let editing_id = self.player_ui.editing_clip_id.clone();
 
-        let (saved_id, updated_clips, total_clip_count) = {
+        let (saved_id, params_changed, updated_clips, total_clip_count) = {
             let state = self.torrent_state.as_mut()?;
             let video = state.videos.iter_mut().find(|v| v.file_id == file_id)?;
 
-            let clip_id = if let Some(existing_id) = editing_id
+            let (clip_id, params_changed) = if let Some(existing_id) = editing_id
                 && let Some(existing) = video.clips.iter_mut().find(|c| c.id == existing_id)
             {
-                let params_changed = existing.start_ms != start_ms
-                    || existing.end_ms != end_ms
-                    || existing.audio_stream_index != audio_stream_index;
-                existing.title = title.clone();
-                existing.start_ms = start_ms;
-                existing.end_ms = end_ms;
-                existing.audio_stream_index = audio_stream_index;
-                if params_changed {
-                    existing.exported_mp4_path = None;
-                }
-                existing.updated_at = Utc::now();
-                existing.id.clone()
+                let changed = update_clip_record_fields(
+                    existing,
+                    title.clone(),
+                    start_ms,
+                    end_ms,
+                    audio_stream_index,
+                );
+                (existing.id.clone(), changed)
             } else {
                 let id = Uuid::new_v4().to_string();
                 video.clips.push(ClipRecord {
@@ -1518,15 +1597,18 @@ impl TorrNReelApp {
                     export_outdated: false,
                     copied_to_clipboard: false,
                 });
-                id
+                (id, false)
             };
 
             video.clips.sort_by_key(|c| (c.start_ms, c.end_ms));
             let clips_clone = video.clips.clone();
             let total_clips: usize = state.videos.iter().map(|v| v.clips.len()).sum();
-            (clip_id, clips_clone, total_clips)
+            (clip_id, params_changed, clips_clone, total_clips)
         };
 
+        if params_changed {
+            self.store.remove_clipboard_clip(&saved_id);
+        }
         self.player_ui.editing_clip_id = Some(saved_id.clone());
         self.player_ui.clip_title = title;
         self.persist_video_clips(&info_hash, file_id, updated_clips, total_clip_count);
@@ -1560,6 +1642,7 @@ impl TorrNReelApp {
         }
         self.stop_clip_preview();
         self.exporting_clips.remove(clip_id);
+        self.store.remove_clipboard_clip(clip_id);
         self.persist_video_clips(&info_hash, file_id, updated_clips, total_clip_count);
     }
 
@@ -1590,6 +1673,82 @@ impl TorrNReelApp {
             return;
         };
 
+        let out_name = ui::player_view::sanitize_clip_filename(
+            &video_stem,
+            clip.start_ms,
+            clip.end_ms,
+            &clip.title,
+        );
+        let output_path = self.store.clips_dir().join(out_name);
+        self.spawn_clip_render_job(ExportJobKind::Export, info_hash, file_id, &v_state, &clip, output_path);
+    }
+
+    /// Saves/updates the active clip and copies its MP4 to the OS clipboard (encoding to cache if needed).
+    pub fn copy_active_clip_to_clipboard(&mut self) {
+        let Some(clip_id) = self.save_active_clip() else {
+            return;
+        };
+        self.copy_saved_clip_to_clipboard(&clip_id);
+    }
+
+    /// Copies a saved clip's MP4 to the OS clipboard, using fast paths when an up-to-date file exists.
+    pub fn copy_saved_clip_to_clipboard(&mut self, clip_id: &str) {
+        if self.exporting_clips.contains_key(clip_id) {
+            return;
+        }
+        let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
+            return;
+        };
+        let info_hash = opened.info_hash.clone();
+        let Some(v_state) = self.active_video_state().cloned() else {
+            return;
+        };
+        let Some(clip) = v_state.clips.iter().find(|c| c.id == clip_id).cloned() else {
+            return;
+        };
+
+        match plan_clipboard_copy(&clip, self.store.clipboard_clip_path(clip_id), |p| p.is_file()) {
+            ClipboardCopyPlan::CopyExisting(path) => {
+                self.copy_existing_file_to_clipboard(&path);
+            }
+            ClipboardCopyPlan::EncodeToCache(output_path) => {
+                self.spawn_clip_render_job(
+                    ExportJobKind::Clipboard,
+                    info_hash,
+                    file_id,
+                    &v_state,
+                    &clip,
+                    output_path,
+                );
+            }
+        }
+    }
+
+    fn copy_existing_file_to_clipboard(&mut self, path: &Path) -> bool {
+        match clipboard::copy_file_to_clipboard(path) {
+            Ok(()) => {
+                let msg = ui::i18n::tr(self.settings.language)
+                    .copied_to_clipboard_toast
+                    .to_string();
+                self.clipboard_toast = Some((msg, Instant::now()));
+                true
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Failed to copy clip to clipboard: {err:#}"));
+                false
+            }
+        }
+    }
+
+    fn spawn_clip_render_job(
+        &mut self,
+        kind: ExportJobKind,
+        info_hash: String,
+        file_id: usize,
+        v_state: &VideoFileState,
+        clip: &ClipRecord,
+        output_path: PathBuf,
+    ) {
         let covering_source = if v_state.is_fully_downloaded {
             if let Some(local_path) = self.engine.local_file_path(&info_hash, file_id) {
                 Some((local_path, 0u64))
@@ -1617,14 +1776,7 @@ impl TorrNReelApp {
             return;
         };
 
-        let out_name = ui::player_view::sanitize_clip_filename(
-            &video_stem,
-            clip.start_ms,
-            clip.end_ms,
-            &clip.title,
-        );
-        let output_path = self.store.clips_dir().join(out_name);
-
+        let clip_id = clip.id.clone();
         let req = ExportRequest {
             source_path,
             segment_start_ms,
@@ -1634,7 +1786,8 @@ impl TorrNReelApp {
             output_path,
         };
 
-        self.exporting_clips.insert(clip_id.clone(), 0.0);
+        self.exporting_clips
+            .insert(clip_id.clone(), ExportJobState { kind, progress: 0.0 });
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
 
@@ -1660,6 +1813,7 @@ impl TorrNReelApp {
                 Err(err) => Err(format!("Export worker panicked: {err}")),
             };
             let _ = ui_tx.send(AppAsyncEvent::ExportFinished {
+                kind,
                 info_hash,
                 file_id,
                 clip_id,
@@ -1962,6 +2116,7 @@ impl TorrNReelApp {
                 self.active_segment_id = None;
                 self.user_switched_manually = false;
                 self.pending_single_open_task = None;
+                self.clipboard_toast = None;
 
                 if next_screen == Screen::Player
                     && let Some(video_id) = first_video_id
@@ -2074,32 +2229,32 @@ impl TorrNReelApp {
                 }
             }
             AppAsyncEvent::ExportProgress { clip_id, progress } => {
-                if self.exporting_clips.contains_key(&clip_id) {
-                    self.exporting_clips.insert(clip_id, progress);
+                if let Some(job) = self.exporting_clips.get_mut(&clip_id) {
+                    job.progress = progress;
                 }
             }
             AppAsyncEvent::ExportFinished {
+                kind,
                 info_hash,
                 file_id,
                 clip_id,
                 result,
             } => {
                 self.exporting_clips.remove(&clip_id);
-                match result {
-                    Ok(output_path) => {
+                match (kind, result) {
+                    (ExportJobKind::Export, Ok(output_path)) => {
                         let updated_info = self
                             .torrent_state
                             .as_mut()
                             .filter(|s| s.info_hash == info_hash)
                             .and_then(|s| s.videos.iter_mut().find(|v| v.file_id == file_id))
-                            .map(|v| {
-                                if let Some(c) = v.clips.iter_mut().find(|c| c.id == clip_id) {
-                                    c.exported_mp4_path = Some(output_path);
-                                    c.updated_at = Utc::now();
-                                }
-                                v.clips.clone()
+                            .and_then(|v| {
+                                let clip = v.clips.iter_mut().find(|c| c.id == clip_id)?;
+                                mark_clip_exported(clip, output_path);
+                                Some(v.clips.clone())
                             });
                         if let Some(clips) = updated_info {
+                            self.store.remove_clipboard_clip(&clip_id);
                             let total_clip_count = self
                                 .torrent_state
                                 .as_ref()
@@ -2107,8 +2262,45 @@ impl TorrNReelApp {
                             self.persist_video_clips(&info_hash, file_id, clips, total_clip_count);
                         }
                     }
-                    Err(err) => {
+                    (ExportJobKind::Clipboard, Ok(final_path)) => {
+                        let clip_exists = self
+                            .torrent_state
+                            .as_ref()
+                            .filter(|s| s.info_hash == info_hash)
+                            .and_then(|s| s.videos.iter().find(|v| v.file_id == file_id))
+                            .is_some_and(|v| v.clips.iter().any(|c| c.id == clip_id));
+                        if !clip_exists {
+                            self.store.remove_clipboard_clip(&clip_id);
+                        } else if self.copy_existing_file_to_clipboard(&final_path) {
+                            let updated_info = self
+                                .torrent_state
+                                .as_mut()
+                                .filter(|s| s.info_hash == info_hash)
+                                .and_then(|s| s.videos.iter_mut().find(|v| v.file_id == file_id))
+                                .and_then(|v| {
+                                    let clip = v.clips.iter_mut().find(|c| c.id == clip_id)?;
+                                    mark_clip_copied_to_clipboard(clip);
+                                    Some(v.clips.clone())
+                                });
+                            if let Some(clips) = updated_info {
+                                let total_clip_count = self
+                                    .torrent_state
+                                    .as_ref()
+                                    .map_or(0, |s| s.videos.iter().map(|v| v.clips.len()).sum());
+                                self.persist_video_clips(
+                                    &info_hash,
+                                    file_id,
+                                    clips,
+                                    total_clip_count,
+                                );
+                            }
+                        }
+                    }
+                    (ExportJobKind::Export, Err(err)) => {
                         self.banner_error = Some(format!("Clip export failed: {err}"));
+                    }
+                    (ExportJobKind::Clipboard, Err(err)) => {
+                        self.banner_error = Some(format!("Clipboard clip export failed: {err}"));
                     }
                 }
             }
@@ -2363,11 +2555,12 @@ fn sync_opened_torrent_to_store(
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedClipOpenPlan, Screen, SubtitleSource, await_pending_closes, back_screen_from_player,
-        has_covering_active_chunk, initial_screen_for_video_count, plan_saved_clip_open,
-        selected_subtitle_source, should_apply_loaded_subtitles,
+        ClipboardCopyPlan, SavedClipOpenPlan, Screen, SubtitleSource, await_pending_closes,
+        back_screen_from_player, has_covering_active_chunk, initial_screen_for_video_count,
+        mark_clip_copied_to_clipboard, mark_clip_exported, plan_clipboard_copy,
+        plan_saved_clip_open, selected_subtitle_source, should_apply_loaded_subtitles,
         should_auto_select_embedded_subtitle, should_auto_open_completed_task,
-        should_auto_open_segment, sync_opened_torrent_to_store,
+        should_auto_open_segment, sync_opened_torrent_to_store, update_clip_record_fields,
     };
     use crate::model::{
         ActiveDownloadTask, ClipRecord, DownloadKind, DownloadStatus, FileKind, SegmentRecord,
@@ -2725,5 +2918,126 @@ mod tests {
         );
 
         engine.shutdown().await;
+    }
+
+    #[test]
+    fn apply_clip_param_change_preserves_exported_path_as_outdated_and_clears_copied() {
+        let mut clip = ClipRecord {
+            id: "c1".into(),
+            title: "Old".into(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            audio_stream_index: 0,
+            exported_mp4_path: Some(PathBuf::from("D:/clips/c1.mp4")),
+            export_outdated: false,
+            copied_to_clipboard: true,
+            updated_at: Utc::now(),
+        };
+        update_clip_record_fields(&mut clip, "New".into(), 1_200, 5_000, 0);
+        assert_eq!(clip.exported_mp4_path, Some(PathBuf::from("D:/clips/c1.mp4")));
+        assert!(clip.export_outdated);
+        assert!(!clip.copied_to_clipboard);
+    }
+
+    #[test]
+    fn mark_clip_exported_clears_outdated_and_copied_flags() {
+        let mut clip = ClipRecord {
+            id: "c1".into(),
+            title: "Clip".into(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            audio_stream_index: 0,
+            exported_mp4_path: Some(PathBuf::from("D:/clips/old.mp4")),
+            export_outdated: true,
+            copied_to_clipboard: true,
+            updated_at: Utc::now(),
+        };
+        mark_clip_exported(&mut clip, PathBuf::from("D:/clips/new.mp4"));
+        assert_eq!(clip.exported_mp4_path, Some(PathBuf::from("D:/clips/new.mp4")));
+        assert!(!clip.export_outdated);
+        assert!(!clip.copied_to_clipboard);
+    }
+
+    #[test]
+    fn mark_clip_copied_sets_flag_and_preserves_existing_export_state() {
+        let mut clip = ClipRecord {
+            id: "c1".into(),
+            title: "Clip".into(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            audio_stream_index: 0,
+            exported_mp4_path: Some(PathBuf::from("D:/clips/old.mp4")),
+            export_outdated: true,
+            copied_to_clipboard: false,
+            updated_at: Utc::now(),
+        };
+        mark_clip_copied_to_clipboard(&mut clip);
+        assert!(clip.copied_to_clipboard);
+        assert!(clip.export_outdated);
+        assert_eq!(clip.exported_mp4_path, Some(PathBuf::from("D:/clips/old.mp4")));
+    }
+
+    #[test]
+    fn title_only_update_preserves_export_and_clipboard_flags() {
+        let mut clip = ClipRecord {
+            id: "c1".into(),
+            title: "Old".into(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            audio_stream_index: 0,
+            exported_mp4_path: Some(PathBuf::from("D:/clips/c1.mp4")),
+            export_outdated: false,
+            copied_to_clipboard: true,
+            updated_at: Utc::now(),
+        };
+        let params_changed = update_clip_record_fields(&mut clip, "Renamed".into(), 1_000, 5_000, 0);
+        assert!(!params_changed);
+        assert_eq!(clip.title, "Renamed");
+        assert!(!clip.export_outdated);
+        assert!(clip.copied_to_clipboard);
+    }
+
+    #[test]
+    fn plan_clipboard_copy_prefers_fresh_export_then_cache_then_encode() {
+        let exported_path = PathBuf::from("D:/clips/c1.mp4");
+        let cache_path = PathBuf::from("D:/cache/c1.mp4");
+        let mut clip = ClipRecord {
+            id: "c1".into(),
+            title: "Clip".into(),
+            start_ms: 1_000,
+            end_ms: 5_000,
+            audio_stream_index: 0,
+            exported_mp4_path: Some(exported_path.clone()),
+            export_outdated: false,
+            copied_to_clipboard: true,
+            updated_at: Utc::now(),
+        };
+
+        // Fast path 1: non-outdated exported MP4 on disk wins over clipboard cache.
+        assert_eq!(
+            plan_clipboard_copy(&clip, cache_path.clone(), |_| true),
+            ClipboardCopyPlan::CopyExisting(exported_path.clone())
+        );
+
+        // Outdated exported MP4 falls back to fast path 2 if clipboard cache file exists.
+        clip.export_outdated = true;
+        assert_eq!(
+            plan_clipboard_copy(&clip, cache_path.clone(), |p| p == cache_path),
+            ClipboardCopyPlan::CopyExisting(cache_path.clone())
+        );
+
+        // If clipboard cache file is missing on disk, must encode to cache.
+        assert_eq!(
+            plan_clipboard_copy(&clip, cache_path.clone(), |p| p == exported_path),
+            ClipboardCopyPlan::EncodeToCache(cache_path.clone())
+        );
+
+        // Fresh export missing on disk and not copied yet -> encode to cache.
+        clip.export_outdated = false;
+        clip.copied_to_clipboard = false;
+        assert_eq!(
+            plan_clipboard_copy(&clip, cache_path.clone(), |_| false),
+            ClipboardCopyPlan::EncodeToCache(cache_path)
+        );
     }
 }

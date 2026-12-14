@@ -3016,7 +3016,7 @@ fn render_clips_panel(
             .player_ui
             .editing_clip_id
             .as_ref()
-            .and_then(|id| app.exporting_clips.get(id).copied());
+            .and_then(|id| app.exporting_clips.get(id).map(|job| job.progress));
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -3083,7 +3083,7 @@ fn render_clips_panel(
         .show(ui, |ui| {
             for clip in &clips {
                 let is_selected = app.player_ui.editing_clip_id.as_deref() == Some(clip.id.as_str());
-                let export_prog = app.exporting_clips.get(&clip.id).copied();
+                let export_prog = app.exporting_clips.get(&clip.id).map(|job| job.progress);
                 let dur_s = clip.end_ms.saturating_sub(clip.start_ms) as f64 / 1000.0;
 
                 let frame = if is_selected {
