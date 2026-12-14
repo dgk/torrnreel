@@ -1865,5 +1865,47 @@ fn probe_and_remux_preserve_and_extract_embedded_subtitles() {
     );
 }
 
+#[test]
+fn player_unload_releases_file_handle_so_cache_dir_deletes_cleanly() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("torrent_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let seg_path = cache_dir.join("file_0_0_6000.mkv");
+    generate_synthetic_mkv(&seg_path).unwrap();
+
+    let mut player = MediaPlayerHandle::spawn(Arc::new(|| {}));
+    player
+        .send(PlayerCommand::LoadSegment {
+            path: seg_path.clone(),
+            segment_start_ms: 0,
+            fps: f64::from(FPS),
+            initial_global_ms: Some(0),
+            auto_play: false,
+        })
+        .unwrap();
+
+    let (events, found) = collect_until(&player, Duration::from_secs(5), |e| {
+        matches!(e, PlayerEvent::FrameReady { .. })
+    });
+    assert!(found, "player failed to emit initial frame: {events:?}");
+
+    player.send(PlayerCommand::Unload).unwrap();
+    // Wait briefly for the player worker thread to drop its open media context.
+    let mut deleted = false;
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&cache_dir).is_ok() {
+            deleted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        deleted && !cache_dir.exists(),
+        "expected Unload to release file handle on {}",
+        seg_path.display()
+    );
+    player.shutdown();
+}
+
 
 

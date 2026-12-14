@@ -488,6 +488,7 @@ impl TorrNReelApp {
 
         self.delete_cache_on_remove.remove(info_hash);
         self.delete_cache_on_remove.remove(&hash);
+        let _ = self.player.send(PlayerCommand::Unload);
 
         self.rt.spawn(async move {
             await_pending_closes(pending_closes).await;
@@ -524,7 +525,7 @@ impl TorrNReelApp {
 
     /// Returns from Level 2 (`Files`) or single-video Level 3 (`Player`) to `Screen::Library`.
     pub fn back_to_library(&mut self) {
-        let _ = self.player.send(PlayerCommand::Pause);
+        let _ = self.player.send(PlayerCommand::Unload);
         if let Some(opened) = self.opened_torrent.take() {
             let hash = opened.info_hash;
             self.active_downloads.retain(|t| t.info_hash != hash);
@@ -563,7 +564,7 @@ impl TorrNReelApp {
             .map_or(0, |t| t.video_files().len());
         match back_screen_from_player(video_count) {
             Screen::Files => {
-                let _ = self.player.send(PlayerCommand::Pause);
+                let _ = self.player.send(PlayerCommand::Unload);
                 self.player_playing = false;
                 if let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id)
                 {

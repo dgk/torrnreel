@@ -35,6 +35,7 @@ pub enum PlayerCommand {
     },
     Play,
     Pause,
+    Unload,
     SeekGlobal(u64),
     StepFrame {
         target_ms: u64,
@@ -765,6 +766,16 @@ impl WorkerState {
         }
     }
 
+    fn handle_unload(&mut self) {
+        if self.playing {
+            self.set_playing_state(false);
+        }
+        if let Some(out) = self.audio_out.as_ref() {
+            out.reset_and_pause();
+        }
+        self.loaded = None;
+    }
+
     fn handle_step_frame(&mut self, target_ms: u64, delta_frames: i32) {
         if self.playing {
             self.set_playing_state(false);
@@ -1292,6 +1303,7 @@ fn run_worker(
                 ),
                 PlayerCommand::Play => state.handle_play(),
                 PlayerCommand::Pause => state.handle_pause(),
+                PlayerCommand::Unload => state.handle_unload(),
                 PlayerCommand::SeekGlobal(ms) => state.handle_seek_global(ms),
                 PlayerCommand::StepFrame {
                     target_ms,

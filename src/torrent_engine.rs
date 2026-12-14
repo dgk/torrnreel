@@ -4080,7 +4080,7 @@ mod tests {
         // opening the magnet URI must succeed quickly using cached source.torrent + fastresume.
         let store2 = Arc::new(ProjectStore::with_root(app_data).unwrap());
         let engine2 = TorrentEngine::new_with_options(
-            store2,
+            store2.clone(),
             TorrentEngineOptions {
                 disable_dht: true,
                 disable_lsd: true,
@@ -4096,6 +4096,8 @@ mod tests {
         assert_eq!(reopened.info_hash, opened.info_hash);
         assert_eq!(reopened.files.len(), 2);
         engine2.remove_torrent_from_session(&reopened.info_hash).await.unwrap();
+        store2.remove_torrent(&reopened.info_hash, true).unwrap();
+        assert!(!store2.torrent_dir(&reopened.info_hash).exists());
         engine2.shutdown().await;
     }
 }

@@ -127,7 +127,7 @@ impl ProjectStore {
         if delete_cache {
             let dir = self.torrent_dir_unlocked(&normalized);
             if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+                remove_dir_all_with_retry(&dir)?;
             }
         }
         Ok(())
@@ -289,6 +289,27 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         return Err(err.into());
     }
     Ok(())
+}
+
+fn remove_dir_all_with_retry(dir: &Path) -> Result<(), std::io::Error> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err)
+                if (err.raw_os_error() == Some(32) || err.kind() == ErrorKind::PermissionDenied)
+                    && attempt < 19 =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("retry loop captured error"))
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
