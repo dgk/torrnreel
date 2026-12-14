@@ -2175,11 +2175,15 @@ impl eframe::App for TorrNReelApp {
         self.drain_events(&ctx);
 
         if let Some(err_msg) = self.banner_error.clone() {
+            let tr = ui::i18n::tr(self.settings.language);
             egui::Panel::top("error_banner").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_RED, format!("Error: {err_msg}"));
+                    ui.colored_label(
+                        ui::theme::DANGER,
+                        format!("{}: {err_msg}", tr.error_prefix),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Dismiss").clicked() {
+                        if ui::components::ghost_button(ui, true, tr.dismiss).clicked() {
                             self.banner_error = None;
                         }
                     });

@@ -1,3 +1,4 @@
+pub mod components;
 pub mod files_view;
 pub mod i18n;
 pub mod library_view;
@@ -5,7 +6,7 @@ pub mod player_view;
 pub mod theme;
 
 use crate::app::TorrNReelApp;
-use crate::model::AppSettings;
+use crate::model::{AppSettings, FontSource, Language};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -48,6 +49,9 @@ pub struct SettingsDraft {
     pub initial_chunk_after_secs: u64,
     pub expand_delta_secs: u64,
     pub show_subtitles_in_player: bool,
+    pub language: Language,
+    pub font_source: FontSource,
+    pub cue_padding_ms: u64,
 }
 
 impl From<&AppSettings> for SettingsDraft {
@@ -67,6 +71,9 @@ impl From<&AppSettings> for SettingsDraft {
             initial_chunk_after_secs: (settings.initial_chunk_after_ms / 1000).max(1),
             expand_delta_secs: (settings.expand_delta_ms / 1000).max(1),
             show_subtitles_in_player: settings.show_subtitles_in_player,
+            language: settings.language,
+            font_source: settings.font_source,
+            cue_padding_ms: settings.cue_padding_ms.min(2000),
         }
     }
 }
@@ -85,8 +92,61 @@ impl SettingsDraft {
             initial_chunk_after_ms: self.initial_chunk_after_secs.max(1).saturating_mul(1000),
             expand_delta_ms: self.expand_delta_secs.max(1).saturating_mul(1000),
             show_subtitles_in_player: self.show_subtitles_in_player,
-            ..AppSettings::default()
+            language: self.language,
+            font_source: self.font_source,
+            cue_padding_ms: self.cue_padding_ms.min(2000),
         }
+    }
+}
+
+fn section_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
+    ui.add_space(6.0);
+}
+
+fn folder_override_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    browse_label: &str,
+    clear_label: &str,
+) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(240.0)
+                .hint_text(hint),
+        );
+        if components::ghost_button(ui, true, browse_label).clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            *value = dir.to_string_lossy().into_owned();
+        }
+        if components::ghost_button(ui, !value.is_empty(), clear_label).clicked() {
+            value.clear();
+        }
+    });
+    ui.end_row();
+}
+
+fn language_label(tr: &i18n::Strings, lang: Language) -> &'static str {
+    match lang {
+        Language::En => tr.settings_language_en,
+        Language::Ru => tr.settings_language_ru,
+    }
+}
+
+fn font_source_label(tr: &i18n::Strings, font: FontSource) -> &'static str {
+    match font {
+        FontSource::Bundled => tr.settings_font_bundled,
+        FontSource::System => tr.settings_font_system,
+        FontSource::OpenDyslexic => tr.settings_font_opendyslexic,
     }
 }
 
@@ -96,118 +156,185 @@ pub fn show_settings_modal(ctx: &egui::Context, app: &mut TorrNReelApp) {
         return;
     }
 
+    let lang = app.settings.language;
+    let tr = i18n::tr(lang);
     let mut is_open = app.settings_open;
     let mut should_save = false;
     let mut should_cancel = false;
 
-    egui::Window::new("Settings")
+    egui::Window::new(tr.settings_title)
+        .id(egui::Id::unique("settings_modal"))
         .open(&mut is_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(520.0)
+        .default_width(580.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label("Storage Folders");
-            ui.add_space(4.0);
-
-            egui::Grid::new("settings_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
+            egui::ScrollArea::vertical()
+                .max_height(560.0)
                 .show(ui, |ui| {
-                    ui.label("Cache directory override:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.settings_draft.cache_dir_override)
-                                .desired_width(240.0)
-                                .hint_text("Default app data directory"),
-                        );
-                        if ui.button("Browse...").clicked()
-                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                        {
-                            app.settings_draft.cache_dir_override =
-                                dir.to_string_lossy().into_owned();
-                        }
-                        if ui.button("Clear").clicked() {
-                            app.settings_draft.cache_dir_override.clear();
-                        }
+                    // 1. Interface & Fonts
+                    components::card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_header(ui, tr.settings_interface_section);
+                        egui::Grid::new("settings_interface_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(tr.settings_language);
+                                egui::ComboBox::from_id_salt("settings_language_combo")
+                                    .selected_text(language_label(tr, app.settings_draft.language))
+                                    .show_ui(ui, |ui| {
+                                        for option in [Language::En, Language::Ru] {
+                                            ui.selectable_value(
+                                                &mut app.settings_draft.language,
+                                                option,
+                                                language_label(tr, option),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(tr.settings_font);
+                                egui::ComboBox::from_id_salt("settings_font_combo")
+                                    .selected_text(font_source_label(
+                                        tr,
+                                        app.settings_draft.font_source,
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for option in [
+                                            FontSource::Bundled,
+                                            FontSource::System,
+                                            FontSource::OpenDyslexic,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut app.settings_draft.font_source,
+                                                option,
+                                                font_source_label(tr, option),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            });
                     });
-                    ui.end_row();
 
-                    ui.label("Export directory override:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.settings_draft.export_dir_override)
-                                .desired_width(240.0)
-                                .hint_text("Default clips directory"),
+                    ui.add_space(8.0);
+
+                    // 2. Storage Folders
+                    components::card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_header(ui, tr.settings_storage_section);
+                        egui::Grid::new("settings_storage_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                folder_override_row(
+                                    ui,
+                                    tr.settings_cache_dir_override,
+                                    &mut app.settings_draft.cache_dir_override,
+                                    tr.settings_cache_dir_hint,
+                                    tr.browse,
+                                    tr.clear,
+                                );
+                                folder_override_row(
+                                    ui,
+                                    tr.settings_export_dir_override,
+                                    &mut app.settings_draft.export_dir_override,
+                                    tr.settings_export_dir_hint,
+                                    tr.browse,
+                                    tr.clear,
+                                );
+                            });
+
+                        ui.add_space(6.0);
+                        let clips_path = app.store.clips_dir().display().to_string();
+                        let cache_path = app.store.torrents_root().display().to_string();
+                        ui.label(
+                            egui::RichText::new(i18n::current_clips_folder(lang, &clips_path))
+                                .small()
+                                .color(theme::TEXT_MUTED),
                         );
-                        if ui.button("Browse...").clicked()
-                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                        {
-                            app.settings_draft.export_dir_override =
-                                dir.to_string_lossy().into_owned();
-                        }
-                        if ui.button("Clear").clicked() {
-                            app.settings_draft.export_dir_override.clear();
-                        }
+                        ui.label(
+                            egui::RichText::new(i18n::current_cache_folder(lang, &cache_path))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr.settings_restart_note)
+                                .small()
+                                .color(theme::WARNING),
+                        );
                     });
-                    ui.end_row();
+
+                    ui.add_space(8.0);
+
+                    // 3. Chunk & Cue Windows
+                    components::card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_header(ui, tr.settings_chunks_section);
+                        egui::Grid::new("settings_chunk_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(tr.settings_chunk_before);
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut app.settings_draft.initial_chunk_before_secs,
+                                    )
+                                    .range(1..=3600)
+                                    .suffix(" s"),
+                                );
+                                ui.end_row();
+
+                                ui.label(tr.settings_chunk_after);
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut app.settings_draft.initial_chunk_after_secs,
+                                    )
+                                    .range(1..=3600)
+                                    .suffix(" s"),
+                                );
+                                ui.end_row();
+
+                                ui.label(tr.settings_expand_delta);
+                                ui.add(
+                                    egui::DragValue::new(&mut app.settings_draft.expand_delta_secs)
+                                        .range(1..=3600)
+                                        .suffix(" s"),
+                                );
+                                ui.end_row();
+
+                                ui.label(tr.settings_cue_padding);
+                                ui.add(
+                                    egui::DragValue::new(&mut app.settings_draft.cue_padding_ms)
+                                        .range(0..=2000)
+                                        .suffix(" ms"),
+                                );
+                                ui.end_row();
+                            });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // 4. Player Subtitles
+                    components::card_frame(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_header(ui, tr.settings_subtitles_section);
+                        ui.checkbox(
+                            &mut app.settings_draft.show_subtitles_in_player,
+                            tr.settings_show_subtitles_in_player,
+                        );
+                    });
                 });
-
-            ui.add_space(6.0);
-            ui.small(format!("Current clips export folder: {}", app.store.clips_dir().display()));
-            ui.small(format!(
-                "Current torrent cache folder: {} (restart app to apply cache path changes)",
-                app.store.torrents_root().display()
-            ));
-
-            ui.separator();
-            ui.label("Chunk Download Windows");
-            ui.add_space(4.0);
-
-            egui::Grid::new("settings_chunk_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Initial chunk before target:");
-                    ui.add(
-                        egui::DragValue::new(&mut app.settings_draft.initial_chunk_before_secs)
-                            .range(1..=3600)
-                            .suffix(" s"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Initial chunk after target:");
-                    ui.add(
-                        egui::DragValue::new(&mut app.settings_draft.initial_chunk_after_secs)
-                            .range(1..=3600)
-                            .suffix(" s"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Expand segment delta:");
-                    ui.add(
-                        egui::DragValue::new(&mut app.settings_draft.expand_delta_secs)
-                            .range(1..=3600)
-                            .suffix(" s"),
-                    );
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.label("Player Subtitles");
-            ui.add_space(4.0);
-            ui.checkbox(
-                &mut app.settings_draft.show_subtitles_in_player,
-                "Show subtitles overlay in player",
-            );
 
             ui.add_space(10.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if components::primary_button(ui, true, tr.save).clicked() {
                     should_save = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if components::ghost_button(ui, true, tr.cancel).clicked() {
                     should_cancel = true;
                 }
             });
@@ -252,7 +379,9 @@ mod tests {
             initial_chunk_after_ms: 45_000,
             expand_delta_ms: 20_000,
             show_subtitles_in_player: true,
-            ..AppSettings::default()
+            language: crate::model::Language::Ru,
+            font_source: crate::model::FontSource::OpenDyslexic,
+            cue_padding_ms: 450,
         };
         let mut draft = SettingsDraft::from(&original);
         assert_eq!(draft.cache_dir_override, "D:/cache");
@@ -261,6 +390,9 @@ mod tests {
         assert_eq!(draft.initial_chunk_after_secs, 45);
         assert_eq!(draft.expand_delta_secs, 20);
         assert!(draft.show_subtitles_in_player);
+        assert_eq!(draft.language, crate::model::Language::Ru);
+        assert_eq!(draft.font_source, crate::model::FontSource::OpenDyslexic);
+        assert_eq!(draft.cue_padding_ms, 450);
 
         draft.export_dir_override = "  D:/exports  ".to_string();
         let converted = draft.to_app_settings();
@@ -272,5 +404,12 @@ mod tests {
         assert_eq!(converted.initial_chunk_before_ms, 12_000);
         assert_eq!(converted.initial_chunk_after_ms, 45_000);
         assert_eq!(converted.expand_delta_ms, 20_000);
+        assert!(converted.show_subtitles_in_player);
+        assert_eq!(converted.language, crate::model::Language::Ru);
+        assert_eq!(converted.font_source, crate::model::FontSource::OpenDyslexic);
+        assert_eq!(converted.cue_padding_ms, 450);
+
+        draft.cue_padding_ms = 5_000;
+        assert_eq!(draft.to_app_settings().cue_padding_ms, 2_000);
     }
 }
