@@ -3,6 +3,8 @@ use crate::chunk_cache;
 use crate::model::{ClipRecord, DownloadKind, DownloadStatus};
 use crate::torrent_engine::TorrentEngine;
 use crate::ui;
+use crate::ui::components::{BadgeTone, badge, empty_state, ghost_button, primary_button};
+use crate::ui::{i18n, theme};
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -86,6 +88,90 @@ pub fn parse_timecode_ms(raw: &str) -> Option<u64> {
     };
 
     total_secs.checked_mul(1000)?.checked_add(ms_part)
+}
+
+/// NLE editing/playback action triggered by keyboard shortcuts in [`show`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerHotkeyAction {
+    ToggleClipPreview,
+    TogglePlayPause,
+    SetIn,
+    SetOut,
+    GoIn,
+    GoOut,
+    SeekDeltaMs(i64),
+    StepFrame(i32),
+}
+
+fn key_pressed_with_shift(input: &egui::InputState, target: egui::Key) -> Option<bool> {
+    for event in &input.events {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+            && *key == target
+        {
+            let has_non_shift = modifiers.alt
+                || modifiers.ctrl
+                || modifiers.command
+                || modifiers.mac_cmd
+                || input.modifiers.alt
+                || input.modifiers.ctrl
+                || input.modifiers.command
+                || input.modifiers.mac_cmd;
+            if !has_non_shift {
+                return Some(modifiers.shift || input.modifiers.shift);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates player NLE hotkeys when keyboard input is not captured by a text field.
+pub fn compute_hotkey_action(
+    ctx_wants_input: bool,
+    has_segment: bool,
+    input: &egui::InputState,
+) -> Option<PlayerHotkeyAction> {
+    if ctx_wants_input || !has_segment {
+        return None;
+    }
+    if let Some(shift) = key_pressed_with_shift(input, egui::Key::Space) {
+        return Some(if shift {
+            PlayerHotkeyAction::ToggleClipPreview
+        } else {
+            PlayerHotkeyAction::TogglePlayPause
+        });
+    }
+    if key_pressed_with_shift(input, egui::Key::I) == Some(false) {
+        return Some(PlayerHotkeyAction::SetIn);
+    }
+    if key_pressed_with_shift(input, egui::Key::O) == Some(false) {
+        return Some(PlayerHotkeyAction::SetOut);
+    }
+    if key_pressed_with_shift(input, egui::Key::OpenBracket) == Some(false) {
+        return Some(PlayerHotkeyAction::GoIn);
+    }
+    if key_pressed_with_shift(input, egui::Key::CloseBracket) == Some(false) {
+        return Some(PlayerHotkeyAction::GoOut);
+    }
+    if let Some(shift) = key_pressed_with_shift(input, egui::Key::ArrowLeft) {
+        return Some(if shift {
+            PlayerHotkeyAction::SeekDeltaMs(-1_000)
+        } else {
+            PlayerHotkeyAction::StepFrame(-1)
+        });
+    }
+    if let Some(shift) = key_pressed_with_shift(input, egui::Key::ArrowRight) {
+        return Some(if shift {
+            PlayerHotkeyAction::SeekDeltaMs(1_000)
+        } else {
+            PlayerHotkeyAction::StepFrame(1)
+        });
+    }
+    None
 }
 
 /// Evaluates clip In-to-Out preview behavior at `pos_ms`.
@@ -197,6 +283,31 @@ impl PlayerUiState {
         } else {
             self.clip_start_ms = self.clip_start_ms.clamp(seg_start, seg_end.saturating_sub(1));
             self.clip_end_ms = self.clip_end_ms.clamp(self.clip_start_ms + 1, seg_end);
+        }
+    }
+
+    /// Sets the clip In marker at `pos_ms` clamped within `[seg_start, seg_end]` and keeps `In < Out`.
+    pub fn set_in_at(&mut self, pos_ms: u64, seg_start: u64, seg_end: u64) {
+        if seg_end <= seg_start {
+            return;
+        }
+        let pos = pos_ms.clamp(seg_start, seg_end.saturating_sub(1));
+        self.clip_start_ms = pos;
+        if self.clip_end_ms <= pos {
+            self.clip_end_ms = pos.saturating_add(1_000).min(seg_end);
+        }
+    }
+
+    /// Sets the clip Out marker at `pos_ms` clamped within `[seg_start, seg_end]` and keeps `In < Out`.
+    pub fn set_out_at(&mut self, pos_ms: u64, seg_start: u64, seg_end: u64) {
+        if seg_end <= seg_start {
+            return;
+        }
+        let min_out = seg_start.saturating_add(1).min(seg_end);
+        let pos = pos_ms.clamp(min_out, seg_end);
+        self.clip_end_ms = pos;
+        if self.clip_start_ms >= pos {
+            self.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
         }
     }
 }
@@ -331,18 +442,75 @@ pub fn clamp_selection_range(
     (start, end)
 }
 
+fn toggle_clip_preview(app: &mut TorrNReelApp) {
+    if app.player_ui.preview_playing {
+        app.stop_clip_preview();
+        if app.player_playing {
+            app.toggle_play_pause();
+        }
+    } else {
+        app.start_clip_preview();
+    }
+}
+
+fn apply_hotkey_action(app: &mut TorrNReelApp, action: PlayerHotkeyAction) {
+    match action {
+        PlayerHotkeyAction::ToggleClipPreview => toggle_clip_preview(app),
+        PlayerHotkeyAction::TogglePlayPause => app.toggle_play_pause(),
+        PlayerHotkeyAction::SetIn => {
+            if let Some((seg_start, seg_end)) = app.active_segment_bounds() {
+                app.player_ui
+                    .set_in_at(app.player_position_ms, seg_start, seg_end);
+            }
+        }
+        PlayerHotkeyAction::SetOut => {
+            if let Some((seg_start, seg_end)) = app.active_segment_bounds() {
+                app.player_ui
+                    .set_out_at(app.player_position_ms, seg_start, seg_end);
+            }
+        }
+        PlayerHotkeyAction::GoIn => {
+            let target = app.active_segment_bounds().map_or(
+                app.player_ui.clip_start_ms,
+                |(seg_start, seg_end)| app.player_ui.clip_start_ms.clamp(seg_start, seg_end),
+            );
+            app.seek_global(target);
+        }
+        PlayerHotkeyAction::GoOut => {
+            let target = app.active_segment_bounds().map_or(
+                app.player_ui.clip_end_ms,
+                |(seg_start, seg_end)| app.player_ui.clip_end_ms.clamp(seg_start, seg_end),
+            );
+            app.seek_global(target);
+        }
+        PlayerHotkeyAction::SeekDeltaMs(delta_ms) => {
+            if let Some((seg_start, seg_end)) = app.active_segment_bounds() {
+                let target = if delta_ms >= 0 {
+                    app.player_position_ms.saturating_add(delta_ms as u64)
+                } else {
+                    app.player_position_ms.saturating_sub(delta_ms.unsigned_abs())
+                }
+                .clamp(seg_start, seg_end);
+                app.seek_global(target);
+            }
+        }
+        PlayerHotkeyAction::StepFrame(delta_frames) => {
+            app.step_playhead_frame(delta_frames);
+        }
+    }
+}
+
 /// Renders Level 3: Video Player, Subtitles, Timelines, and Clip Export view.
 pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
+    let tr = i18n::tr(app.settings.language);
     let Some(opened) = app.opened_torrent.clone() else {
-        ui.label("No torrent is currently open.");
-        if ui.button("← Library").clicked() {
+        if empty_state(ui, tr.no_torrent_open, "", Some(tr.back_to_library)) {
             app.back_to_library();
         }
         return;
     };
     let Some(file_id) = app.active_video_id else {
-        ui.label("No video is currently selected.");
-        if ui.button("← Back").clicked() {
+        if empty_state(ui, tr.no_video_selected, "", Some(tr.back_button)) {
             app.back_from_player();
         }
         return;
@@ -359,14 +527,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
         return;
     }
 
-    ui.separator();
+    ui.add_space(6.0);
 
-    // Handle Spacebar play/pause when not typing inside a text field.
-    if !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(egui::Key::Space))
-        && app.active_segment_id.is_some()
-    {
-        app.toggle_play_pause();
+    let hotkey_action = ui.input(|i| {
+        compute_hotkey_action(
+            ui.ctx().egui_wants_keyboard_input(),
+            app.active_segment_id.is_some(),
+            i,
+        )
+    });
+    if let Some(action) = hotkey_action {
+        apply_hotkey_action(app, action);
     }
 
     let subtitle_files: Vec<_> = opened
@@ -406,6 +577,9 @@ fn render_top_bar(
     file_id: usize,
     video_file_name: &str,
 ) -> bool {
+    let lang = app.settings.language;
+    let tr = i18n::tr(lang);
+
     let mut go_back = false;
     let mut open_settings = false;
     let mut retry_probe = false;
@@ -441,99 +615,161 @@ fn render_top_bar(
         .cloned()
         .collect();
 
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("← Back").clicked() {
-            go_back = true;
-        }
-        ui.heading(video_file_name);
+    let display_name = Path::new(video_file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(video_file_name);
 
-        ui.separator();
+    egui::Frame::NONE
+        .fill(theme::BG_PANEL)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            egui::Sides::new()
+                .shrink_left()
+                .truncate()
+                .height(28.0)
+                .show(
+                    ui,
+                    |ui| {
+                        let prev_wrap = ui.style().wrap_mode;
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        if ghost_button(ui, true, tr.back_button).clicked() {
+                            go_back = true;
+                        }
+                        ui.style_mut().wrap_mode = prev_wrap;
 
-        if is_fully_downloaded {
-            ui.colored_label(egui::Color32::LIGHT_GREEN, "Full Video Downloaded (100%)");
-        } else if is_full_running {
-            let pct = full_progress.unwrap_or(0.0).clamp(0.0, 1.0);
-            ui.add(
-                egui::ProgressBar::new(pct)
-                    .desired_width(130.0)
-                    .text(format!("Full: {:.0}%", pct * 100.0)),
-            );
-            if ui.button("Stop").clicked() {
-                stop_full = true;
-            }
-        } else if ui.button("Download Full Video").clicked() {
-            start_full = true;
-        }
+                        let reserve_probe_w = if is_probing || !has_probe { 150.0 } else { 0.0 };
+                        let max_name_w = (ui.available_width() - reserve_probe_w).max(60.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(max_name_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(display_name)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(video_file_name);
+                        });
 
-        if is_probing {
-            ui.separator();
-            ui.spinner();
-            ui.label("Probing video metadata...");
-        } else if !has_probe {
-            ui.separator();
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                app.probe_error
-                    .as_deref()
-                    .unwrap_or("Video metadata not probed"),
-            );
-            if ui.button("Retry").clicked() {
-                retry_probe = true;
-            }
-        }
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        if is_probing {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(tr.probing_metadata)
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        } else if !has_probe {
+                            let err_hint = app.probe_error.as_deref().unwrap_or(tr.not_probed);
+                            ui.horizontal(|ui| {
+                                badge(ui, tr.not_probed, BadgeTone::Yellow);
+                            })
+                            .response
+                            .on_hover_text(err_hint);
+                            if ghost_button(ui, true, tr.retry).clicked() {
+                                retry_probe = true;
+                            }
+                        }
+                        ui.style_mut().wrap_mode = prev_wrap;
+                    },
+                    |ui| {
+                        let prev_wrap = ui.style().wrap_mode;
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Settings").clicked() {
-                open_settings = true;
-            }
-            if let Some(stats) = app.engine.torrent_stats(info_hash) {
-                ui.small(format!(
-                    "Peers: {} | Down: {:.2} MB/s",
-                    stats.connected_peers, stats.download_speed_mbps
-                ));
-            }
-        });
-    });
+                        if ghost_button(ui, true, &format!("⚙ {}", tr.settings_button)).clicked() {
+                            open_settings = true;
+                        }
 
-    if !chunk_tasks.is_empty() {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.small("Active chunks:");
-            for task in &chunk_tasks {
-                let pct = match task.status {
-                    DownloadStatus::Running { progress } => progress.clamp(0.0, 1.0),
-                    _ => 0.0,
-                };
-                let range_label = match task.kind {
-                    DownloadKind::Chunk {
-                        start_ms, end_ms, ..
-                    } if end_ms > start_ms => {
-                        format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms))
-                    }
-                    _ => task.label.clone(),
-                };
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.small(&range_label);
+                        if let Some(stats) = app.engine.torrent_stats(info_hash) {
+                            let tone = if stats.connected_peers > 0 {
+                                BadgeTone::Sky
+                            } else {
+                                BadgeTone::Neutral
+                            };
+                            badge(
+                                ui,
+                                &i18n::peers_speed(lang, stats.connected_peers, stats.download_speed_mbps),
+                                tone,
+                            );
+                        }
+
+                        if is_fully_downloaded {
+                            badge(ui, tr.full_100_badge, BadgeTone::Green);
+                        } else if is_full_running {
+                            if ghost_button(ui, true, tr.stop).clicked() {
+                                stop_full = true;
+                            }
+                            let pct = full_progress.unwrap_or(0.0).clamp(0.0, 1.0);
                             ui.add(
                                 egui::ProgressBar::new(pct)
-                                    .desired_width(64.0)
+                                    .desired_width(110.0)
                                     .text(format!("{:.0}%", pct * 100.0)),
                             );
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Stop chunk download")
-                                .clicked()
-                            {
-                                cancel_task_id = Some(task.task_id.clone());
-                            }
-                        });
-                    });
-            }
+                        } else if ghost_button(ui, true, tr.download_full).clicked() {
+                            start_full = true;
+                        }
+
+                        if !chunk_tasks.is_empty() {
+                            let chunks_btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(i18n::active_chunks_button(
+                                        lang,
+                                        chunk_tasks.len(),
+                                    ))
+                                    .small()
+                                    .color(theme::ACCENT_BRIGHT),
+                                )
+                                .fill(egui::Color32::from_rgba_unmultiplied(0x02, 0x84, 0xC7, 36))
+                                .stroke(egui::Stroke::new(1.0, theme::ACCENT))
+                                .corner_radius(egui::CornerRadius::same(10)),
+                            );
+                            egui::Popup::from_toggle_button_response(&chunks_btn)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_min_width(280.0);
+                                    for task in &chunk_tasks {
+                                        let pct = match task.status {
+                                            DownloadStatus::Running { progress } => {
+                                                progress.clamp(0.0, 1.0)
+                                            }
+                                            _ => 0.0,
+                                        };
+                                        let range_label = match task.kind {
+                                            DownloadKind::Chunk {
+                                                start_ms, end_ms, ..
+                                            } if end_ms > start_ms => format!(
+                                                "{}–{}",
+                                                ui::format_ms(start_ms),
+                                                ui::format_ms(end_ms)
+                                            ),
+                                            _ => task.label.clone(),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.monospace(&range_label);
+                                            ui.add(
+                                                egui::ProgressBar::new(pct)
+                                                    .desired_width(90.0)
+                                                    .text(format!("{:.0}%", pct * 100.0)),
+                                            );
+                                            if ghost_button(ui, true, "×")
+                                                .on_hover_text(tr.cancel)
+                                                .clicked()
+                                            {
+                                                cancel_task_id = Some(task.task_id.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+
+                        ui.style_mut().wrap_mode = prev_wrap;
+                    },
+                );
         });
-    }
 
     if go_back {
         app.back_from_player();
@@ -908,10 +1144,17 @@ fn render_video_canvas(
     app: &TorrNReelApp,
     probe: Option<&crate::model::VideoProbe>,
 ) {
+    let tr = i18n::tr(app.settings.language);
     let avail = ui.available_size();
     let rect = ui.allocate_exact_size(avail, egui::Sense::hover()).0;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 14, 18));
+    painter.rect_filled(rect, 6.0, theme::BG_VIEWPORT);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
 
     if let Some(tex) = &app.texture {
         let tex_size = tex.resolution_vec2();
@@ -949,7 +1192,7 @@ fn render_video_canvas(
             let galley = painter.layout(
                 cue.text.clone(),
                 egui::FontId::proportional(font_size),
-                egui::Color32::WHITE,
+                theme::TEXT_PRIMARY,
                 max_width,
             );
             let pad = egui::vec2(12.0, 6.0);
@@ -961,24 +1204,47 @@ fn render_video_canvas(
                 egui::pos2(box_center_x - box_size.x * 0.5, box_bottom - box_size.y),
                 box_size,
             );
-            painter.rect_filled(box_rect, 4.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 195));
-            painter.galley(box_rect.min + pad, galley, egui::Color32::WHITE);
+            painter.rect_filled(
+                box_rect,
+                6.0,
+                egui::Color32::from_rgba_unmultiplied(10, 12, 15, 205),
+            );
+            painter.rect_stroke(
+                box_rect,
+                6.0,
+                egui::Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(box_rect.min + pad, galley, theme::TEXT_PRIMARY);
         }
     } else {
         let message = if app.pending_single_open_task.is_some() {
-            "Downloading segment for playback..."
+            tr.starting
         } else if app.probing_video_id == app.active_video_id {
-            "Probing video metadata..."
+            tr.probing_metadata
         } else {
-            "Click on the global timeline or a subtitle cue to download and preview a segment."
+            tr.no_segment_loaded
         };
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            message,
-            egui::FontId::proportional(15.0),
-            egui::Color32::GRAY,
+        let wrap_w = (rect.width() - 32.0).max(120.0);
+        let galley = painter.layout(
+            message.to_string(),
+            egui::FontId::proportional(14.5),
+            theme::TEXT_MUTED,
+            wrap_w,
         );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, theme::TEXT_MUTED);
+    }
+}
+
+fn toggle_pill_button(ui: &mut egui::Ui, enabled: bool, active: bool, label: &str) -> egui::Response {
+    if active {
+        primary_button(ui, enabled, label)
+    } else {
+        ghost_button(ui, enabled, label)
     }
 }
 
@@ -987,65 +1253,154 @@ fn render_transport_controls(
     app: &mut TorrNReelApp,
     probe: Option<&crate::model::VideoProbe>,
 ) {
+    let tr = i18n::tr(app.settings.language);
     let duration_ms = probe.map_or(0, |p| p.duration_ms);
-    let has_loaded_segment = app.active_segment_id.is_some();
-
-    ui.horizontal_wrapped(|ui| {
-        let play_label = if app.player_playing { "Pause" } else { "Play" };
-        if ui
-            .add_enabled(has_loaded_segment, egui::Button::new(play_label))
-            .clicked()
-        {
-            app.toggle_play_pause();
-        }
-
-        ui.label(format!(
-            "{} / {}",
-            ui::format_ms(app.player_position_ms),
-            ui::format_ms(duration_ms)
-        ));
-
-        ui.separator();
-        ui.label("Volume:");
-        let mut vol = app.player_volume;
-        if ui
-            .add(
-                egui::Slider::new(&mut vol, 0.0..=1.0)
-                    .show_value(false)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-            )
-            .changed()
-        {
-            app.set_player_volume(vol);
-        }
-        ui.small(format!("{:.0}%", app.player_volume * 100.0));
-
-        if let Some(p) = probe
-            && !p.audio_tracks.is_empty()
-        {
-            ui.separator();
-            ui.label("Audio:");
-            let current_idx = app.player_audio_track.min(p.audio_tracks.len() - 1);
-            let current_label = format_audio_track_label(current_idx, &p.audio_tracks[current_idx]);
-            let mut next_track: Option<usize> = None;
-            egui::ComboBox::from_id_salt("player_audio_track_combo")
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    for (ordinal, track) in p.audio_tracks.iter().enumerate() {
-                        let label = format_audio_track_label(ordinal, track);
-                        if ui
-                            .selectable_label(ordinal == current_idx, label)
-                            .clicked()
-                        {
-                            next_track = Some(ordinal);
-                        }
-                    }
-                });
-            if let Some(ordinal) = next_track {
-                app.set_player_audio_track(ordinal);
-            }
-        }
+    let seg_bounds = app.active_segment_bounds();
+    let has_loaded_segment = seg_bounds.is_some();
+    let has_valid_clip = seg_bounds.is_some_and(|(seg_start, seg_end)| {
+        app.player_ui.clip_end_ms > app.player_ui.clip_start_ms
+            && app.player_ui.clip_start_ms >= seg_start
+            && app.player_ui.clip_end_ms <= seg_end
     });
+
+    egui::Frame::NONE
+        .fill(theme::BG_PANEL)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                if ghost_button(ui, has_loaded_segment, "◀|")
+                    .on_hover_text("←")
+                    .clicked()
+                {
+                    app.step_playhead_frame(-1);
+                }
+
+                let play_label = if app.player_playing {
+                    format!("⏸ {}", tr.pause_label)
+                } else {
+                    format!("▶ {}", tr.play_label)
+                };
+                if primary_button(ui, has_loaded_segment, &play_label)
+                    .on_hover_text("Space")
+                    .clicked()
+                {
+                    app.toggle_play_pause();
+                }
+
+                if ghost_button(ui, has_loaded_segment, "|▶")
+                    .on_hover_text("→")
+                    .clicked()
+                {
+                    app.step_playhead_frame(1);
+                }
+
+                ui.monospace(format!(
+                    "{} / {}",
+                    ui::format_ms_precise(app.player_position_ms),
+                    ui::format_ms(duration_ms)
+                ));
+
+                ui.separator();
+
+                let clip_btn_label = format!("▶ {}", tr.preview_clip_button);
+                if toggle_pill_button(
+                    ui,
+                    has_valid_clip,
+                    app.player_ui.preview_playing,
+                    &clip_btn_label,
+                )
+                .on_hover_text("Shift+Space")
+                .clicked()
+                {
+                    toggle_clip_preview(app);
+                }
+
+                let loop_label = format!("🔁 {}", tr.loop_button);
+                if toggle_pill_button(ui, true, app.player_ui.preview_loop, &loop_label).clicked()
+                {
+                    app.player_ui.preview_loop = !app.player_ui.preview_loop;
+                }
+
+                ui.separator();
+
+                if ghost_button(ui, has_loaded_segment, tr.go_in_button)
+                    .on_hover_text("[")
+                    .clicked()
+                    && let Some((seg_start, seg_end)) = seg_bounds
+                {
+                    app.seek_global(app.player_ui.clip_start_ms.clamp(seg_start, seg_end));
+                }
+                if ghost_button(ui, has_loaded_segment, tr.set_in_button)
+                    .on_hover_text("I")
+                    .clicked()
+                    && let Some((seg_start, seg_end)) = seg_bounds
+                {
+                    app.player_ui
+                        .set_in_at(app.player_position_ms, seg_start, seg_end);
+                }
+                if ghost_button(ui, has_loaded_segment, tr.set_out_button)
+                    .on_hover_text("O")
+                    .clicked()
+                    && let Some((seg_start, seg_end)) = seg_bounds
+                {
+                    app.player_ui
+                        .set_out_at(app.player_position_ms, seg_start, seg_end);
+                }
+                if ghost_button(ui, has_loaded_segment, tr.go_out_button)
+                    .on_hover_text("]")
+                    .clicked()
+                    && let Some((seg_start, seg_end)) = seg_bounds
+                {
+                    app.seek_global(app.player_ui.clip_end_ms.clamp(seg_start, seg_end));
+                }
+
+                ui.separator();
+                ui.label(format!("{}:", tr.volume_label));
+                let mut vol = app.player_volume;
+                ui.style_mut().spacing.slider_width = 84.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut vol, 0.0..=1.0)
+                            .show_value(false)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    app.set_player_volume(vol);
+                }
+                ui.monospace(format!("{:.0}%", app.player_volume * 100.0));
+
+                if let Some(p) = probe
+                    && !p.audio_tracks.is_empty()
+                {
+                    ui.separator();
+                    ui.label(format!("{}:", tr.audio_label));
+                    let current_idx = app.player_audio_track.min(p.audio_tracks.len() - 1);
+                    let current_label =
+                        format_audio_track_label(current_idx, &p.audio_tracks[current_idx]);
+                    let mut next_track: Option<usize> = None;
+                    egui::ComboBox::from_id_salt("player_audio_track_combo")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (ordinal, track) in p.audio_tracks.iter().enumerate() {
+                                let label = format_audio_track_label(ordinal, track);
+                                if ui
+                                    .selectable_label(ordinal == current_idx, label)
+                                    .clicked()
+                                {
+                                    next_track = Some(ordinal);
+                                }
+                            }
+                        });
+                    if let Some(ordinal) = next_track {
+                        app.set_player_audio_track(ordinal);
+                    }
+                }
+            });
+        });
 }
 
 fn format_audio_track_label(ordinal: usize, track: &crate::model::AudioTrack) -> String {
@@ -1664,19 +2019,14 @@ fn render_marker_row(
     }
 
     if set_in_out_clicked {
-        let pos = app.player_position_ms.clamp(range_min, range_max);
         match target {
             MarkerTarget::Start => {
-                app.player_ui.clip_start_ms = pos;
-                if app.player_ui.clip_end_ms <= pos {
-                    app.player_ui.clip_end_ms = (pos + 1_000).min(seg_end);
-                }
+                app.player_ui
+                    .set_in_at(app.player_position_ms, seg_start, seg_end);
             }
             MarkerTarget::End => {
-                app.player_ui.clip_end_ms = pos;
-                if app.player_ui.clip_start_ms >= pos {
-                    app.player_ui.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
-                }
+                app.player_ui
+                    .set_out_at(app.player_position_ms, seg_start, seg_end);
             }
         }
     }
@@ -2042,5 +2392,113 @@ mod tests {
         assert_eq!(state.local_view_end_ms, 0);
         assert_eq!(state.editing_timecode, None);
         assert!(state.timecode_input.is_empty());
+    }
+
+    #[test]
+    fn set_in_and_out_markers_clamp_and_maintain_order() {
+        let mut ui = PlayerUiState {
+            clip_start_ms: 10_000,
+            clip_end_ms: 20_000,
+            ..Default::default()
+        };
+
+        ui.set_in_at(15_000, 5_000, 30_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (15_000, 20_000));
+
+        // Setting In past current Out pushes Out forward inside segment
+        ui.set_in_at(25_000, 5_000, 30_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (25_000, 26_000));
+
+        // Setting Out before current In pulls In back inside segment
+        ui.set_out_at(8_000, 5_000, 30_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (7_000, 8_000));
+    }
+
+    fn eval_hotkey_with_key(
+        ctx_wants_input: bool,
+        has_segment: bool,
+        key: super::egui::Key,
+        modifiers: super::egui::Modifiers,
+    ) -> Option<super::PlayerHotkeyAction> {
+        let ctx = super::egui::Context::default();
+        let raw = super::egui::RawInput {
+            screen_rect: Some(super::egui::Rect::from_min_size(
+                super::egui::Pos2::ZERO,
+                super::egui::vec2(800.0, 600.0),
+            )),
+            events: vec![super::egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut result = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            result = ui.input(|i| super::compute_hotkey_action(ctx_wants_input, has_segment, i));
+        });
+        out.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn compute_hotkey_action_maps_nle_shortcuts_and_respects_guards() {
+        use super::PlayerHotkeyAction;
+        use super::egui::{Key, Modifiers};
+
+        assert_eq!(
+            eval_hotkey_with_key(true, true, Key::Space, Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, false, Key::Space, Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::Space, Modifiers::SHIFT),
+            Some(PlayerHotkeyAction::ToggleClipPreview)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::Space, Modifiers::NONE),
+            Some(PlayerHotkeyAction::TogglePlayPause)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::I, Modifiers::NONE),
+            Some(PlayerHotkeyAction::SetIn)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::O, Modifiers::NONE),
+            Some(PlayerHotkeyAction::SetOut)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::OpenBracket, Modifiers::NONE),
+            Some(PlayerHotkeyAction::GoIn)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::CloseBracket, Modifiers::NONE),
+            Some(PlayerHotkeyAction::GoOut)
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::ArrowLeft, Modifiers::SHIFT),
+            Some(PlayerHotkeyAction::SeekDeltaMs(-1_000))
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::ArrowRight, Modifiers::SHIFT),
+            Some(PlayerHotkeyAction::SeekDeltaMs(1_000))
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::ArrowLeft, Modifiers::NONE),
+            Some(PlayerHotkeyAction::StepFrame(-1))
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::ArrowRight, Modifiers::NONE),
+            Some(PlayerHotkeyAction::StepFrame(1))
+        );
+        assert_eq!(
+            eval_hotkey_with_key(false, true, Key::I, Modifiers::CTRL),
+            None
+        );
     }
 }
