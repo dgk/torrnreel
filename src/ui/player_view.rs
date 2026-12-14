@@ -12,7 +12,14 @@ use std::process::Command;
 
 const MIN_TIMELINE_SELECTION_MS: u64 = 1_000;
 const DRAG_THRESHOLD_PX: f32 = 4.0;
-const GLOBAL_TIMELINE_HEIGHT: f32 = 34.0;
+const GLOBAL_RULER_HEIGHT: f32 = 14.0;
+const GLOBAL_TRACK_HEIGHT: f32 = 30.0;
+const LOCAL_RULER_HEIGHT: f32 = 14.0;
+const LOCAL_TRACK_HEIGHT: f32 = 48.0;
+const LOCAL_SCROLLBAR_HEIGHT: f32 = 8.0;
+const MIN_LOCAL_VIEW_SPAN_MS: u64 = 2_000;
+const HANDLE_HIT_RADIUS_PX: f32 = 10.0;
+const LONG_FULL_VIDEO_THRESHOLD_MS: u64 = 300_000;
 
 /// Identifies which clip marker (`Start` or `End`) initiated a `StepFrame` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +218,12 @@ pub struct PlayerUiState {
     pub local_view_end_ms: u64,
     pub editing_timecode: Option<MarkerTarget>,
     pub timecode_input: String,
+    local_view_seg_bounds: Option<(u64, u64)>,
+    local_drag_marker: Option<MarkerTarget>,
+    local_pan_anchor: Option<(f32, u64, u64)>,
+    local_scrollbar_drag: Option<(f32, u64, u64)>,
+    focus_timecode_edit: bool,
+    last_live_seek_at: Option<(f64, u64)>,
 }
 
 impl PlayerUiState {
@@ -232,6 +245,12 @@ impl PlayerUiState {
         self.local_view_end_ms = 0;
         self.editing_timecode = None;
         self.timecode_input.clear();
+        self.local_view_seg_bounds = None;
+        self.local_drag_marker = None;
+        self.local_pan_anchor = None;
+        self.local_scrollbar_drag = None;
+        self.focus_timecode_edit = false;
+        self.last_live_seek_at = None;
     }
 
     /// Applies a `StepFrameResult::landed_ms` to the marker that requested the frame step.
@@ -309,6 +328,147 @@ impl PlayerUiState {
         if self.clip_start_ms >= pos {
             self.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
         }
+    }
+
+    /// Updates a dragged `In` or `Out` handle without crossing the opposite marker,
+    /// keeping `seg_start <= clip_start_ms < clip_end_ms <= seg_end`.
+    pub fn drag_marker_to(
+        &mut self,
+        target: MarkerTarget,
+        target_ms: u64,
+        seg_start: u64,
+        seg_end: u64,
+    ) {
+        if seg_end <= seg_start {
+            return;
+        }
+        self.ensure_markers_within_or_reset(seg_start, seg_end);
+        match target {
+            MarkerTarget::Start => {
+                let max_in = self.clip_end_ms.saturating_sub(1).max(seg_start);
+                self.clip_start_ms = target_ms.clamp(seg_start, max_in);
+            }
+            MarkerTarget::End => {
+                let min_out = self.clip_start_ms.saturating_add(1).min(seg_end);
+                self.clip_end_ms = target_ms.clamp(min_out, seg_end);
+            }
+        }
+    }
+
+    /// Applies an inline timecode edit for `target`, keeping `seg_start <= In < Out <= seg_end`.
+    pub fn apply_timecode_edit(
+        &mut self,
+        target: MarkerTarget,
+        target_ms: u64,
+        seg_start: u64,
+        seg_end: u64,
+    ) {
+        if seg_end <= seg_start {
+            return;
+        }
+        match target {
+            MarkerTarget::Start => {
+                let max_in = seg_end.saturating_sub(1);
+                self.clip_start_ms = target_ms.clamp(seg_start, max_in);
+                if self.clip_end_ms <= self.clip_start_ms {
+                    self.clip_end_ms = self.clip_start_ms.saturating_add(1).min(seg_end);
+                }
+                self.clip_end_ms = self.clip_end_ms.clamp(self.clip_start_ms + 1, seg_end);
+            }
+            MarkerTarget::End => {
+                let min_out = seg_start.saturating_add(1).min(seg_end);
+                self.clip_end_ms = target_ms.clamp(min_out, seg_end);
+                if self.clip_start_ms >= self.clip_end_ms {
+                    self.clip_start_ms = self.clip_end_ms.saturating_sub(1).max(seg_start);
+                }
+                self.clip_start_ms = self
+                    .clip_start_ms
+                    .clamp(seg_start, self.clip_end_ms.saturating_sub(1));
+            }
+        }
+    }
+
+    /// Initializes or re-clamps `local_view_start_ms`/`local_view_end_ms` when active segment
+    /// bounds load, expand, or switch.
+    pub fn sync_local_view_to_segment(
+        &mut self,
+        seg_start: u64,
+        seg_end: u64,
+        is_fully_downloaded: bool,
+        playhead_ms: u64,
+    ) {
+        if seg_end <= seg_start {
+            self.local_view_start_ms = seg_start;
+            self.local_view_end_ms = seg_end;
+            self.local_view_seg_bounds = None;
+            return;
+        }
+
+        let init_window = |ui: &Self| -> (u64, u64) {
+            let seg_span = seg_end - seg_start;
+            if is_fully_downloaded && seg_span > LONG_FULL_VIDEO_THRESHOLD_MS {
+                let has_valid_markers = ui.clip_end_ms > ui.clip_start_ms
+                    && ui.clip_start_ms >= seg_start
+                    && ui.clip_end_ms <= seg_end;
+                let (center, init_span) = if has_valid_markers {
+                    let clip_span = ui.clip_end_ms - ui.clip_start_ms;
+                    let c = ui.clip_start_ms + clip_span / 2;
+                    let w = clip_span.saturating_mul(2).clamp(60_000, LONG_FULL_VIDEO_THRESHOLD_MS);
+                    (c, w.min(seg_span))
+                } else {
+                    (
+                        playhead_ms.clamp(seg_start, seg_end),
+                        120_000_u64.min(seg_span),
+                    )
+                };
+                let mut vs = center.saturating_sub(init_span / 2).max(seg_start);
+                let mut ve = vs.saturating_add(init_span).min(seg_end);
+                if ve.saturating_sub(vs) < init_span {
+                    vs = ve.saturating_sub(init_span).max(seg_start);
+                }
+                if ve <= vs {
+                    ve = seg_end;
+                }
+                (vs, ve)
+            } else {
+                (seg_start, seg_end)
+            }
+        };
+
+        let (vs, ve) = match self.local_view_seg_bounds {
+            None => init_window(self),
+            Some((prev_s, prev_e)) if (prev_s, prev_e) == (seg_start, seg_end) => {
+                if self.local_view_end_ms <= self.local_view_start_ms {
+                    init_window(self)
+                } else {
+                    let mut vs = self.local_view_start_ms.clamp(seg_start, seg_end.saturating_sub(1));
+                    let mut ve = self.local_view_end_ms.clamp(vs + 1, seg_end);
+                    if ve <= vs {
+                        vs = seg_start;
+                        ve = seg_end;
+                    }
+                    (vs, ve)
+                }
+            }
+            Some((prev_s, prev_e)) if seg_start <= prev_s && seg_end >= prev_e => {
+                // Active segment expanded (or 100% probe arrived): keep full fit if previously fitted,
+                // otherwise clamp current zoomed window to new bounds.
+                if self.local_view_start_ms <= prev_s && self.local_view_end_ms >= prev_e {
+                    (seg_start, seg_end)
+                } else if self.local_view_end_ms > self.local_view_start_ms {
+                    let vs = self.local_view_start_ms.clamp(seg_start, seg_end.saturating_sub(1));
+                    let ve = self.local_view_end_ms.clamp(vs + 1, seg_end);
+                    (vs, ve)
+                } else {
+                    init_window(self)
+                }
+            }
+            Some(_) => init_window(self),
+        };
+
+        self.local_view_start_ms = vs;
+        self.local_view_end_ms = ve;
+        self.local_view_seg_bounds = Some((seg_start, seg_end));
     }
 }
 
@@ -402,22 +562,209 @@ pub fn sanitize_clip_filename(video_stem: &str, start_ms: u64, end_ms: u64, titl
     format!("{final_base}.mp4")
 }
 
+/// Converts a timeline X coordinate into a clamped millisecond timestamp within `view_start_ms..=view_end_ms`.
+pub fn window_x_to_ms(
+    x: f32,
+    rect_min_x: f32,
+    rect_width: f32,
+    view_start_ms: u64,
+    view_end_ms: u64,
+) -> u64 {
+    if rect_width <= 0.0 || view_end_ms <= view_start_ms {
+        return view_start_ms;
+    }
+    let span = (view_end_ms - view_start_ms) as f64;
+    let t = ((x - rect_min_x) / rect_width).clamp(0.0, 1.0) as f64;
+    view_start_ms.saturating_add((t * span).round().clamp(0.0, span) as u64)
+}
+
+/// Converts a millisecond timestamp clamped within `view_start_ms..=view_end_ms` into a timeline X coordinate.
+pub fn ms_to_window_x(
+    ms: u64,
+    rect_min_x: f32,
+    rect_width: f32,
+    view_start_ms: u64,
+    view_end_ms: u64,
+) -> f32 {
+    if rect_width <= 0.0 || view_end_ms <= view_start_ms {
+        return rect_min_x;
+    }
+    let clamped = ms.clamp(view_start_ms, view_end_ms);
+    let ratio = ((clamped - view_start_ms) as f64 / (view_end_ms - view_start_ms) as f64) as f32;
+    rect_min_x + ratio * rect_width
+}
+
 /// Converts a timeline X coordinate into a clamped millisecond timestamp within `0..=duration_ms`.
 pub fn timeline_x_to_ms(x: f32, rect_min_x: f32, rect_width: f32, duration_ms: u64) -> u64 {
-    if rect_width <= 0.0 || duration_ms == 0 {
-        return 0;
-    }
-    let t = ((x - rect_min_x) / rect_width).clamp(0.0, 1.0) as f64;
-    (t * duration_ms as f64).round().clamp(0.0, duration_ms as f64) as u64
+    window_x_to_ms(x, rect_min_x, rect_width, 0, duration_ms)
 }
 
 /// Converts a millisecond timestamp within `0..=duration_ms` into a timeline X coordinate.
 pub fn ms_to_timeline_x(ms: u64, rect_min_x: f32, rect_width: f32, duration_ms: u64) -> f32 {
-    if rect_width <= 0.0 || duration_ms == 0 {
-        return rect_min_x;
+    ms_to_window_x(ms, rect_min_x, rect_width, 0, duration_ms)
+}
+
+/// Computes clean, evenly-spaced ruler tick timestamps in `[start_ms, end_ms]` with at most `max_ticks` entries.
+pub fn compute_ruler_ticks(start_ms: u64, end_ms: u64, max_ticks: usize) -> Vec<u64> {
+    if end_ms <= start_ms || max_ticks == 0 {
+        return Vec::new();
     }
-    let ratio = (ms.min(duration_ms) as f64 / duration_ms as f64) as f32;
-    rect_min_x + ratio * rect_width
+    if max_ticks == 1 {
+        return vec![start_ms];
+    }
+
+    const NICE_STEPS_MS: &[u64] = &[
+        1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000,
+        120_000, 300_000, 600_000, 900_000, 1_800_000, 3_600_000, 7_200_000, 14_400_000,
+        28_800_000,
+    ];
+
+    let count_for_step = |step: u64| -> (u64, usize) {
+        let first = start_ms.div_ceil(step).saturating_mul(step);
+        if first > end_ms {
+            (first, 0)
+        } else {
+            let count = ((end_ms - first) / step) as usize + 1;
+            (first, count)
+        }
+    };
+
+    let chosen_step = NICE_STEPS_MS
+        .iter()
+        .copied()
+        .find(|&step| {
+            let (_, count) = count_for_step(step);
+            count >= 2 && count <= max_ticks
+        })
+        .or_else(|| {
+            NICE_STEPS_MS.iter().copied().find(|&step| {
+                let (_, count) = count_for_step(step);
+                count >= 1 && count <= max_ticks
+            })
+        })
+        .unwrap_or_else(|| ((end_ms - start_ms) / max_ticks as u64).max(1));
+
+    let (first, _) = count_for_step(chosen_step);
+    let mut ticks = Vec::new();
+    let mut t = first;
+    while t <= end_ms && ticks.len() < max_ticks {
+        ticks.push(t);
+        match t.checked_add(chosen_step) {
+            Some(next) if next > t => t = next,
+            _ => break,
+        }
+    }
+    if ticks.is_empty() {
+        ticks.push(start_ms);
+    }
+    ticks
+}
+
+/// Zooms the local timeline view window around `anchor_ms` while staying within `[seg_start, seg_end]`
+/// and clamping the minimum span to `min_span_ms`.
+pub fn zoom_window_around(
+    view_start: u64,
+    view_end: u64,
+    seg_start: u64,
+    seg_end: u64,
+    anchor_ms: u64,
+    zoom_factor: f64,
+    min_span_ms: u64,
+) -> (u64, u64) {
+    if seg_end <= seg_start {
+        return (seg_start, seg_end);
+    }
+    let seg_span = seg_end - seg_start;
+    let effective_min = min_span_ms.max(1).min(seg_span);
+
+    let mut cur_start = view_start.clamp(seg_start, seg_end);
+    let mut cur_end = view_end.clamp(seg_start, seg_end);
+    if cur_end <= cur_start {
+        cur_start = seg_start;
+        cur_end = seg_end;
+    }
+    let cur_span = cur_end - cur_start;
+
+    let factor = if zoom_factor.is_finite() && zoom_factor > 0.0 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let new_span = ((cur_span as f64) * factor)
+        .round()
+        .clamp(effective_min as f64, seg_span as f64) as u64;
+
+    let clamped_anchor = anchor_ms.clamp(cur_start, cur_end);
+    let anchor_ratio = ((clamped_anchor - cur_start) as f64) / (cur_span as f64);
+    let ideal_start = (clamped_anchor as f64) - (new_span as f64) * anchor_ratio;
+
+    let mut new_start = if ideal_start <= seg_start as f64 {
+        seg_start
+    } else {
+        ideal_start.round() as u64
+    };
+    let mut new_end = new_start.saturating_add(new_span);
+    if new_end > seg_end {
+        new_end = seg_end;
+        new_start = seg_end.saturating_sub(new_span).max(seg_start);
+    }
+    (new_start, new_end)
+}
+
+/// Pans the local timeline view window by `delta_ms`, clamping cleanly to `[seg_start, seg_end]`
+/// while preserving window span.
+pub fn pan_window_by(
+    view_start: u64,
+    view_end: u64,
+    seg_start: u64,
+    seg_end: u64,
+    delta_ms: i64,
+) -> (u64, u64) {
+    if seg_end <= seg_start {
+        return (seg_start, seg_end);
+    }
+    let cur_start = view_start.clamp(seg_start, seg_end);
+    let cur_end = view_end.clamp(seg_start, seg_end);
+    if cur_end <= cur_start {
+        return (seg_start, seg_end);
+    }
+    let span = cur_end - cur_start;
+    if delta_ms < 0 {
+        let shift = delta_ms.unsigned_abs().min(cur_start - seg_start);
+        let new_start = cur_start - shift;
+        (new_start, new_start + span)
+    } else {
+        let shift = (delta_ms as u64).min(seg_end - cur_end);
+        let new_start = cur_start + shift;
+        (new_start, new_start + span)
+    }
+}
+
+/// Hit-tests `In` and `Out` trim handles within `radius_px`, returning the closest handle if in range.
+pub fn hit_test_trim_handle(
+    pointer_x: f32,
+    in_x: Option<f32>,
+    out_x: Option<f32>,
+    radius_px: f32,
+) -> Option<MarkerTarget> {
+    let d_in = in_x
+        .map(|x| (pointer_x - x).abs())
+        .filter(|&d| d <= radius_px);
+    let d_out = out_x
+        .map(|x| (pointer_x - x).abs())
+        .filter(|&d| d <= radius_px);
+    match (d_in, d_out) {
+        (Some(di), Some(do_)) => {
+            if di <= do_ {
+                Some(MarkerTarget::Start)
+            } else {
+                Some(MarkerTarget::End)
+            }
+        }
+        (Some(_), None) => Some(MarkerTarget::Start),
+        (None, Some(_)) => Some(MarkerTarget::End),
+        (None, None) => None,
+    }
 }
 
 /// Clamps a drag-selection `[anchor_ms, current_ms]` into `0..=duration_ms` with minimum span sanity.
@@ -1431,6 +1778,142 @@ fn format_stream_track_label(
     format!("{prefix} {} ({})", ordinal + 1, parts.join(", "))
 }
 
+fn format_ruler_tick(tick_ms: u64, span_ms: u64) -> String {
+    if span_ms < 10_000 && !tick_ms.is_multiple_of(1000) {
+        format!("{}.{}", ui::format_ms(tick_ms), (tick_ms % 1000) / 100)
+    } else {
+        ui::format_ms(tick_ms)
+    }
+}
+
+fn render_time_ruler(
+    ui: &egui::Ui,
+    ruler_rect: egui::Rect,
+    view_start_ms: u64,
+    view_end_ms: u64,
+    max_ticks: usize,
+) {
+    if view_end_ms <= view_start_ms || ruler_rect.width() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter_at(ruler_rect);
+    let ticks = compute_ruler_ticks(view_start_ms, view_end_ms, max_ticks);
+    let span_ms = view_end_ms - view_start_ms;
+    let font = egui::FontId::monospace(10.0);
+    let mut last_label_right_x = ruler_rect.min.x - 10.0;
+
+    for tick_ms in ticks {
+        let x = ms_to_window_x(
+            tick_ms,
+            ruler_rect.min.x,
+            ruler_rect.width(),
+            view_start_ms,
+            view_end_ms,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(x, ruler_rect.max.y - 4.0),
+                egui::pos2(x, ruler_rect.max.y),
+            ],
+            egui::Stroke::new(1.0, theme::BORDER),
+        );
+
+        let label = format_ruler_tick(tick_ms, span_ms);
+        let galley = painter.layout_no_wrap(label, font.clone(), theme::TEXT_MUTED);
+        let text_w = galley.size().x;
+        let (draw_x, label_left_x, label_right_x) = if x - text_w * 0.5 < ruler_rect.min.x + 2.0 {
+            let left = ruler_rect.min.x + 2.0;
+            (left, left, left + text_w)
+        } else if x + text_w * 0.5 > ruler_rect.max.x - 2.0 {
+            let left = (ruler_rect.max.x - 2.0 - text_w).max(ruler_rect.min.x + 2.0);
+            (left, left, left + text_w)
+        } else {
+            let left = x - text_w * 0.5;
+            (left, left, left + text_w)
+        };
+
+        if label_left_x >= last_label_right_x + 6.0 {
+            painter.galley(
+                egui::pos2(draw_x, ruler_rect.min.y),
+                galley,
+                theme::TEXT_MUTED,
+            );
+            last_label_right_x = label_right_x;
+        }
+    }
+}
+
+fn seek_global_throttled(app: &mut TorrNReelApp, ui_time: f64, target_ms: u64, force: bool) {
+    const LIVE_SEEK_INTERVAL_SECS: f64 = 0.04;
+    if !force
+        && let Some((last_time, last_ms)) = app.player_ui.last_live_seek_at
+        && (last_ms == target_ms || (ui_time - last_time) < LIVE_SEEK_INTERVAL_SECS)
+    {
+        return;
+    }
+    if force && app.player_position_ms == target_ms {
+        app.player_ui.last_live_seek_at = Some((ui_time, target_ms));
+        return;
+    }
+    app.player_ui.last_live_seek_at = Some((ui_time, target_ms));
+    app.seek_global(target_ms);
+}
+
+fn draw_playhead_with_cap(painter: &egui::Painter, rect: egui::Rect, px: f32) {
+    let cap_half_w = 5.0;
+    let cap_h = 6.0;
+    let top_y = rect.min.y + 1.0;
+    let cap_points = vec![
+        egui::pos2(px, top_y),
+        egui::pos2(px + cap_half_w, top_y + cap_h * 0.5),
+        egui::pos2(px, top_y + cap_h),
+        egui::pos2(px - cap_half_w, top_y + cap_h * 0.5),
+    ];
+    painter.line_segment(
+        [
+            egui::pos2(px, top_y + cap_h * 0.5),
+            egui::pos2(px, rect.max.y),
+        ],
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        cap_points,
+        egui::Color32::WHITE,
+        egui::Stroke::new(1.0, theme::BG_VIEWPORT),
+    ));
+}
+
+fn draw_trim_bracket_handle(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    x: f32,
+    is_start: bool,
+    highlighted: bool,
+) {
+    let color = if highlighted {
+        egui::Color32::from_rgb(0xFB, 0xBF, 0x24)
+    } else {
+        theme::CLIP_AMBER
+    };
+    let arm_dir = if is_start { 1.0 } else { -1.0 };
+    let arm_len = 7.0;
+    let top_y = rect.min.y + 2.0;
+    let bot_y = rect.max.y - 2.0;
+
+    painter.line_segment(
+        [egui::pos2(x, top_y), egui::pos2(x, bot_y)],
+        egui::Stroke::new(3.0, color),
+    );
+    painter.line_segment(
+        [egui::pos2(x, top_y), egui::pos2(x + arm_dir * arm_len, top_y)],
+        egui::Stroke::new(2.5, color),
+    );
+    painter.line_segment(
+        [egui::pos2(x, bot_y), egui::pos2(x + arm_dir * arm_len, bot_y)],
+        egui::Stroke::new(2.5, color),
+    );
+}
+
 fn render_global_timeline(
     ui: &mut egui::Ui,
     app: &mut TorrNReelApp,
@@ -1439,22 +1922,35 @@ fn render_global_timeline(
     duration_ms: u64,
     v_state: Option<&crate::model::VideoFileState>,
 ) {
+    let tr = i18n::tr(app.settings.language);
     ui.horizontal(|ui| {
-        ui.strong("Global Timeline");
-        ui.small("(Click to jump/download • Drag to select a parallel range)");
+        ui.strong(tr.global_timeline_title);
+        ui.label(
+            egui::RichText::new(format!("({})", tr.global_timeline_hint))
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
     });
 
-    let desired_size = egui::vec2(ui.available_width(), GLOBAL_TIMELINE_HEIGHT);
+    if duration_ms > 0 {
+        let (ruler_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), GLOBAL_RULER_HEIGHT),
+            egui::Sense::hover(),
+        );
+        render_time_ruler(ui, ruler_rect, 0, duration_ms, 8);
+    }
+
+    let desired_size = egui::vec2(ui.available_width(), GLOBAL_TRACK_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
     // Base track
-    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(32, 36, 44));
+    painter.rect_filled(rect, 4.0, theme::BG_INPUT);
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(64, 70, 82)),
-        egui::StrokeKind::Middle,
+        egui::Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
     );
 
     if duration_ms == 0 {
@@ -1463,7 +1959,7 @@ fn render_global_timeline(
             egui::Align2::CENTER_CENTER,
             "Duration unavailable — probe video metadata first",
             egui::FontId::proportional(12.0),
-            egui::Color32::GRAY,
+            theme::TEXT_MUTED,
         );
         return;
     }
@@ -1472,13 +1968,9 @@ fn render_global_timeline(
     let clips = v_state.map(|v| v.clips.as_slice()).unwrap_or(&[]);
     let is_fully_downloaded = v_state.is_some_and(|v| v.is_fully_downloaded);
 
-    // 1. Completed segments (teal/blue)
+    // 1. Completed segments (NLE Graphite teal/sky)
     if is_fully_downloaded {
-        painter.rect_filled(
-            rect.shrink(2.0),
-            3.0,
-            egui::Color32::from_rgb(36, 130, 148),
-        );
+        painter.rect_filled(rect.shrink(2.0), 3.0, theme::SEGMENT_TEAL);
     } else {
         for seg in segments {
             let x0 = ms_to_timeline_x(seg.start_ms, rect.min.x, rect.width(), duration_ms);
@@ -1486,21 +1978,30 @@ fn render_global_timeline(
                 .max(x0 + 2.0);
             let is_active = app.active_segment_id.as_deref() == Some(seg.id.as_str());
             let fill = if is_active {
-                egui::Color32::from_rgb(48, 165, 185)
+                theme::ACCENT
             } else {
-                egui::Color32::from_rgb(32, 108, 132)
+                theme::SEGMENT_TEAL
             };
             let seg_rect = egui::Rect::from_min_max(
                 egui::pos2(x0, rect.min.y + 3.0),
                 egui::pos2(x1, rect.max.y - 3.0),
             );
             painter.rect_filled(seg_rect, 2.0, fill);
+            if is_active {
+                painter.line_segment(
+                    [
+                        egui::pos2(seg_rect.min.x, seg_rect.min.y),
+                        egui::pos2(seg_rect.max.x, seg_rect.min.y),
+                    ],
+                    egui::Stroke::new(1.5, theme::ACCENT_BRIGHT),
+                );
+            }
         }
     }
 
-    // 2. Active downloading chunks (striped/pulsing)
+    // 2. Active downloading chunks (striped/pulsing sky accent)
     let pulse_t = (ui.input(|i| i.time) * 3.0).sin() * 0.5 + 0.5;
-    let pulse_alpha = (110.0 + pulse_t * 95.0) as u8;
+    let pulse_alpha = (90.0 + pulse_t * 95.0) as u8;
     struct ActiveChunkOverlay {
         chunk_rect: egui::Rect,
         cancel_badge: Option<egui::Rect>,
@@ -1521,15 +2022,14 @@ fn render_global_timeline(
             let x0 = ms_to_timeline_x(start_ms, rect.min.x, rect.width(), duration_ms);
             let x1 = ms_to_timeline_x(end_ms, rect.min.x, rect.width(), duration_ms).max(x0 + 3.0);
             let chunk_rect = egui::Rect::from_min_max(
-                egui::pos2(x0, rect.min.y + 4.0),
-                egui::pos2(x1, rect.max.y - 4.0),
+                egui::pos2(x0, rect.min.y + 3.0),
+                egui::pos2(x1, rect.max.y - 3.0),
             );
             painter.rect_filled(
                 chunk_rect,
                 2.0,
-                egui::Color32::from_rgba_unmultiplied(90, 195, 255, pulse_alpha),
+                egui::Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, pulse_alpha),
             );
-            // Diagonal stripe accent
             let stripe_step = 8.0;
             let mut sx = chunk_rect.min.x;
             while sx < chunk_rect.max.x {
@@ -1537,7 +2037,10 @@ fn render_global_timeline(
                 let y_end = chunk_rect.min.y + (x_end - sx);
                 painter.line_segment(
                     [egui::pos2(sx, chunk_rect.min.y), egui::pos2(x_end, y_end)],
-                    egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                    egui::Stroke::new(
+                        1.5,
+                        egui::Color32::from_rgba_unmultiplied(0xF1, 0xF5, 0xF9, 110),
+                    ),
                 );
                 sx += stripe_step;
             }
@@ -1545,32 +2048,28 @@ fn render_global_timeline(
                 DownloadStatus::Running { progress } => {
                     let prog_w = chunk_rect.width() * progress.clamp(0.0, 1.0);
                     let prog_rect = egui::Rect::from_min_max(
-                        egui::pos2(chunk_rect.min.x, chunk_rect.max.y - 4.0),
+                        egui::pos2(chunk_rect.min.x, chunk_rect.max.y - 3.0),
                         egui::pos2(chunk_rect.min.x + prog_w, chunk_rect.max.y),
                     );
-                    painter.rect_filled(prog_rect, 0.0, egui::Color32::LIGHT_BLUE);
+                    painter.rect_filled(prog_rect, 0.0, theme::ACCENT_BRIGHT);
                     Some(progress)
                 }
                 _ => None,
             };
             let cancel_badge = if chunk_rect.width() >= 18.0 {
-                let badge = egui::Rect::from_min_size(
+                let badge_rect = egui::Rect::from_min_size(
                     egui::pos2(chunk_rect.max.x - 14.0, chunk_rect.min.y + 1.0),
                     egui::vec2(13.0, 13.0),
                 );
-                painter.rect_filled(
-                    badge,
-                    2.0,
-                    egui::Color32::from_rgba_unmultiplied(20, 24, 30, 200),
-                );
+                painter.rect_filled(badge_rect, 2.0, theme::BG_INPUT);
                 painter.text(
-                    badge.center(),
+                    badge_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "×",
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::TEXT_PRIMARY,
                 );
-                Some(badge)
+                Some(badge_rect)
             } else {
                 None
             };
@@ -1585,7 +2084,7 @@ fn render_global_timeline(
         }
     }
 
-    // 3. Saved clips (orange blocks along upper/middle band)
+    // 3. Saved clips (amber markers along upper band)
     let mut clip_hit_rects: Vec<(egui::Rect, ClipRecord)> = Vec::with_capacity(clips.len());
     for clip in clips {
         let x0 = ms_to_timeline_x(clip.start_ms, rect.min.x, rect.width(), duration_ms);
@@ -1593,14 +2092,17 @@ fn render_global_timeline(
         let is_editing = app.player_ui.editing_clip_id.as_deref() == Some(clip.id.as_str());
         let clip_rect = egui::Rect::from_min_max(
             egui::pos2(x0, rect.min.y + 4.0),
-            egui::pos2(x1, rect.min.y + 13.0),
+            egui::pos2(x1, rect.min.y + 12.0),
         );
-        let fill = if is_editing {
-            egui::Color32::from_rgb(255, 175, 45)
-        } else {
-            egui::Color32::from_rgb(235, 130, 30)
-        };
-        painter.rect_filled(clip_rect, 2.0, fill);
+        painter.rect_filled(clip_rect, 2.0, theme::CLIP_AMBER);
+        if is_editing {
+            painter.rect_stroke(
+                clip_rect,
+                2.0,
+                egui::Stroke::new(1.0, theme::TEXT_PRIMARY),
+                egui::StrokeKind::Outside,
+            );
+        }
         clip_hit_rects.push((clip_rect, clip.clone()));
     }
 
@@ -1623,13 +2125,13 @@ fn render_global_timeline(
             painter.rect_filled(
                 sel_rect,
                 2.0,
-                egui::Color32::from_rgba_unmultiplied(255, 225, 90, 90),
+                egui::Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, 64),
             );
             painter.rect_stroke(
                 sel_rect,
                 2.0,
-                egui::Stroke::new(1.5, egui::Color32::YELLOW),
-                egui::StrokeKind::Middle,
+                egui::Stroke::new(1.5, theme::ACCENT_BRIGHT),
+                egui::StrokeKind::Inside,
             );
         }
     }
@@ -1805,230 +2307,645 @@ fn render_local_timeline(
     duration_ms: u64,
     v_state: Option<&crate::model::VideoFileState>,
 ) {
+    let tr = i18n::tr(app.settings.language);
     let is_fully_downloaded = v_state.is_some_and(|v| v.is_fully_downloaded);
     let Some((seg_start, seg_end)) = app.active_segment_bounds() else {
-        ui.group(|ui| {
-            ui.label("Local Segment Timeline: no segment open yet.");
-        });
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.local_timeline_empty).color(theme::TEXT_MUTED));
+            });
         return;
     };
     if seg_end <= seg_start {
         return;
     }
 
+    app.player_ui.sync_local_view_to_segment(
+        seg_start,
+        seg_end,
+        is_fully_downloaded,
+        app.player_position_ms,
+    );
+
+    let seg_span = seg_end - seg_start;
     let expand_secs = (app.settings.expand_delta_ms / 1000).max(1);
 
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Local Timeline");
-            ui.label(format!(
-                "Segment: {} – {}",
-                ui::format_ms(seg_start),
-                ui::format_ms(seg_end)
-            ));
+    egui::Frame::NONE
+        .fill(theme::BG_PANEL)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
 
-            if !is_fully_downloaded {
-                let segments = v_state.map(|v| v.segments.as_slice()).unwrap_or(&[]);
-                let active_chunks = app.active_chunk_ranges_for_active_video();
-                let next_right = chunk_cache::compute_next_expand_right(
-                    segments,
-                    &active_chunks,
-                    seg_start,
-                    seg_end,
-                    duration_ms,
-                    app.settings.expand_delta_ms,
+            // 1. Header bar: title, segment range, zoom controls, segment expand buttons
+            let view_start = app.player_ui.local_view_start_ms;
+            let view_end = app.player_ui.local_view_end_ms;
+            let view_span = view_end.saturating_sub(view_start);
+            let min_zoom_span = MIN_LOCAL_VIEW_SPAN_MS.min(seg_span);
+            let can_zoom_out = view_span < seg_span;
+            let can_zoom_in = view_span > min_zoom_span;
+            let has_valid_clip = app.player_ui.clip_end_ms > app.player_ui.clip_start_ms
+                && app.player_ui.clip_start_ms >= seg_start
+                && app.player_ui.clip_end_ms <= seg_end;
+            let zoom_anchor = if app.player_position_ms >= view_start
+                && app.player_position_ms <= view_end
+            {
+                app.player_position_ms
+            } else {
+                view_start + view_span / 2
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr.local_timeline_title);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} – {}",
+                        ui::format_ms(seg_start),
+                        ui::format_ms(seg_end)
+                    ))
+                    .small()
+                    .color(theme::TEXT_MUTED),
                 );
-                let next_left = chunk_cache::compute_next_expand_left(
-                    segments,
-                    &active_chunks,
-                    seg_start,
-                    seg_end,
-                    app.settings.expand_delta_ms,
+                ui.separator();
+
+                if ghost_button(ui, can_zoom_out, "−")
+                    .on_hover_text("Zoom out")
+                    .clicked()
+                {
+                    let (ns, ne) = zoom_window_around(
+                        view_start,
+                        view_end,
+                        seg_start,
+                        seg_end,
+                        zoom_anchor,
+                        2.0,
+                        MIN_LOCAL_VIEW_SPAN_MS,
+                    );
+                    app.player_ui.local_view_start_ms = ns;
+                    app.player_ui.local_view_end_ms = ne;
+                }
+                if ghost_button(ui, can_zoom_in, "+")
+                    .on_hover_text("Zoom in")
+                    .clicked()
+                {
+                    let (ns, ne) = zoom_window_around(
+                        view_start,
+                        view_end,
+                        seg_start,
+                        seg_end,
+                        zoom_anchor,
+                        0.5,
+                        MIN_LOCAL_VIEW_SPAN_MS,
+                    );
+                    app.player_ui.local_view_start_ms = ns;
+                    app.player_ui.local_view_end_ms = ne;
+                }
+                if ghost_button(ui, can_zoom_out, tr.zoom_fit).clicked() {
+                    app.player_ui.local_view_start_ms = seg_start;
+                    app.player_ui.local_view_end_ms = seg_end;
+                }
+                if ghost_button(ui, has_valid_clip, tr.zoom_to_clip).clicked() {
+                    let clip_s = app.player_ui.clip_start_ms;
+                    let clip_e = app.player_ui.clip_end_ms;
+                    let clip_len = clip_e - clip_s;
+                    let pad = (clip_len / 6).max(500);
+                    let mut target_s = clip_s.saturating_sub(pad).max(seg_start);
+                    let mut target_e = clip_e.saturating_add(pad).min(seg_end);
+                    if target_e.saturating_sub(target_s) < min_zoom_span {
+                        let center = clip_s + clip_len / 2;
+                        target_s = center.saturating_sub(min_zoom_span / 2).max(seg_start);
+                        target_e = target_s.saturating_add(min_zoom_span).min(seg_end);
+                        target_s = target_e.saturating_sub(min_zoom_span).max(seg_start);
+                    }
+                    app.player_ui.local_view_start_ms = target_s;
+                    app.player_ui.local_view_end_ms = target_e;
+                }
+
+                if !is_fully_downloaded {
+                    let segments = v_state.map(|v| v.segments.as_slice()).unwrap_or(&[]);
+                    let active_chunks = app.active_chunk_ranges_for_active_video();
+                    let next_right = chunk_cache::compute_next_expand_right(
+                        segments,
+                        &active_chunks,
+                        seg_start,
+                        seg_end,
+                        duration_ms,
+                        app.settings.expand_delta_ms,
+                    );
+                    let next_left = chunk_cache::compute_next_expand_left(
+                        segments,
+                        &active_chunks,
+                        seg_start,
+                        seg_end,
+                        app.settings.expand_delta_ms,
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost_button(ui, next_right.is_some(), &format!("+{expand_secs}s →"))
+                            .on_hover_text("Expand active segment forward")
+                            .clicked()
+                            && let Some((start_ms, end_ms)) = next_right
+                        {
+                            let label = format!("Expand +{expand_secs}s");
+                            app.spawn_chunk_download_for_active_video(
+                                start_ms, end_ms, true, None, label,
+                            );
+                        }
+
+                        if ghost_button(ui, next_left.is_some(), &format!("← -{expand_secs}s"))
+                            .on_hover_text("Expand active segment backward")
+                            .clicked()
+                            && let Some((start_ms, end_ms)) = next_left
+                        {
+                            let label = format!("Expand -{expand_secs}s");
+                            app.spawn_chunk_download_for_active_video(
+                                start_ms, end_ms, true, None, label,
+                            );
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Re-read potentially updated view window from zoom buttons above
+            let view_start = app.player_ui.local_view_start_ms;
+            let view_end = app.player_ui.local_view_end_ms;
+
+            // 2. Local zoomed time ruler
+            let (ruler_rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), LOCAL_RULER_HEIGHT),
+                egui::Sense::hover(),
+            );
+            render_time_ruler(ui, ruler_rect, view_start, view_end, 8);
+
+            // 3. Single 48px interactive NLE track
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), LOCAL_TRACK_HEIGHT),
+                egui::Sense::click_and_drag(),
+            );
+            let painter = ui.painter_at(rect);
+
+            painter.rect_filled(rect, 4.0, theme::BG_INPUT);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+
+            // Subtle internal vertical grid ticks
+            for tick_ms in compute_ruler_ticks(view_start, view_end, 16) {
+                let x = ms_to_window_x(tick_ms, rect.min.x, rect.width(), view_start, view_end);
+                painter.line_segment(
+                    [
+                        egui::pos2(x, rect.min.y + 1.0),
+                        egui::pos2(x, rect.max.y - 1.0),
+                    ],
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(0x2A, 0x30, 0x3B, 140),
+                    ),
                 );
+            }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            next_right.is_some(),
-                            egui::Button::new(format!("+{expand_secs}s →")),
-                        )
-                        .on_hover_text("Expand active segment forward")
-                        .clicked()
-                        && let Some((start_ms, end_ms)) = next_right
-                    {
-                        let label = format!("Expand +{}s", expand_secs);
-                        app.spawn_chunk_download_for_active_video(
-                            start_ms, end_ms, true, None, label,
-                        );
-                    }
+            // Shaded amber trim range [clip_start_ms .. clip_end_ms]
+            let clip_start = app.player_ui.clip_start_ms;
+            let clip_end = app.player_ui.clip_end_ms;
+            if clip_end > clip_start && clip_end > view_start && clip_start < view_end {
+                let trim_x0 =
+                    ms_to_window_x(clip_start, rect.min.x, rect.width(), view_start, view_end);
+                let trim_x1 =
+                    ms_to_window_x(clip_end, rect.min.x, rect.width(), view_start, view_end);
+                let trim_rect = egui::Rect::from_min_max(
+                    egui::pos2(trim_x0, rect.min.y + 2.0),
+                    egui::pos2(trim_x1, rect.max.y - 2.0),
+                );
+                painter.rect_filled(
+                    trim_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 52),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(trim_rect.min.x, trim_rect.min.y),
+                        egui::pos2(trim_rect.max.x, trim_rect.min.y),
+                    ],
+                    egui::Stroke::new(2.0, theme::CLIP_AMBER),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(trim_rect.min.x, trim_rect.max.y),
+                        egui::pos2(trim_rect.max.x, trim_rect.max.y),
+                    ],
+                    egui::Stroke::new(2.0, theme::CLIP_AMBER),
+                );
+            }
 
-                    if ui
-                        .add_enabled(
-                            next_left.is_some(),
-                            egui::Button::new(format!("← -{expand_secs}s")),
-                        )
-                        .on_hover_text("Expand active segment backward")
-                        .clicked()
-                        && let Some((start_ms, end_ms)) = next_left
-                    {
-                        let label = format!("Expand -{}s", expand_secs);
-                        app.spawn_chunk_download_for_active_video(
-                            start_ms, end_ms, true, None, label,
-                        );
+            let visible_in_x = (clip_start >= view_start && clip_start <= view_end)
+                .then(|| ms_to_window_x(clip_start, rect.min.x, rect.width(), view_start, view_end));
+            let visible_out_x = (clip_end >= view_start && clip_end <= view_end)
+                .then(|| ms_to_window_x(clip_end, rect.min.x, rect.width(), view_start, view_end));
+
+            let hover_handle = response.hover_pos().and_then(|pos| {
+                hit_test_trim_handle(pos.x, visible_in_x, visible_out_x, HANDLE_HIT_RADIUS_PX)
+            });
+
+            if let Some(in_x) = visible_in_x {
+                let highlighted = app.player_ui.local_drag_marker == Some(MarkerTarget::Start)
+                    || hover_handle == Some(MarkerTarget::Start);
+                draw_trim_bracket_handle(&painter, rect, in_x, true, highlighted);
+            }
+            if let Some(out_x) = visible_out_x {
+                let highlighted = app.player_ui.local_drag_marker == Some(MarkerTarget::End)
+                    || hover_handle == Some(MarkerTarget::End);
+                draw_trim_bracket_handle(&painter, rect, out_x, false, highlighted);
+            }
+
+            // Crisp white playhead line with top diamond/cap
+            if app.player_position_ms >= view_start && app.player_position_ms <= view_end {
+                let px = ms_to_window_x(
+                    app.player_position_ms,
+                    rect.min.x,
+                    rect.width(),
+                    view_start,
+                    view_end,
+                );
+                draw_playhead_with_cap(&painter, rect, px);
+            }
+
+            // Cursor feedback & tooltip
+            let shift_held = ui.input(|i| i.modifiers.shift);
+            if app.player_ui.local_pan_anchor.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if app.player_ui.local_drag_marker.is_some() || hover_handle.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if response.hovered() && shift_held {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+
+            if let Some(hover_pos) = response.hover_pos() {
+                let hover_ms =
+                    window_x_to_ms(hover_pos.x, rect.min.x, rect.width(), view_start, view_end);
+                let tooltip = match hover_handle {
+                    Some(MarkerTarget::Start) => {
+                        format!("{}: {}", tr.in_label, ui::format_ms_precise(clip_start))
                     }
-                });
+                    Some(MarkerTarget::End) => {
+                        format!("{}: {}", tr.out_label, ui::format_ms_precise(clip_end))
+                    }
+                    None => ui::format_ms_precise(hover_ms),
+                };
+                response.clone().on_hover_text(tooltip);
+            }
+
+            // Mouse wheel zoom around cursor
+            if response.hovered()
+                && let Some(hover_pos) = response.hover_pos()
+            {
+                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.1 {
+                    let anchor_ms = window_x_to_ms(
+                        hover_pos.x,
+                        rect.min.x,
+                        rect.width(),
+                        view_start,
+                        view_end,
+                    );
+                    let factor = 0.85_f64.powf((scroll_y / 40.0) as f64).clamp(0.4, 2.5);
+                    let (ns, ne) = zoom_window_around(
+                        view_start,
+                        view_end,
+                        seg_start,
+                        seg_end,
+                        anchor_ms,
+                        factor,
+                        MIN_LOCAL_VIEW_SPAN_MS,
+                    );
+                    app.player_ui.local_view_start_ms = ns;
+                    app.player_ui.local_view_end_ms = ne;
+                }
+            }
+
+            // Track drag & click interactions (pan, handle drag, playhead scrub)
+            let ui_time = ui.input(|i| i.time);
+            let view_start = app.player_ui.local_view_start_ms;
+            let view_end = app.player_ui.local_view_end_ms;
+
+            if response.drag_started()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                if response.drag_started_by(egui::PointerButton::Middle) || shift_held {
+                    app.player_ui.local_pan_anchor = Some((pos.x, view_start, view_end));
+                } else if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(target) =
+                        hit_test_trim_handle(pos.x, visible_in_x, visible_out_x, HANDLE_HIT_RADIUS_PX)
+                    {
+                        app.player_ui.local_drag_marker = Some(target);
+                    } else {
+                        let target_ms =
+                            window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
+                                .clamp(seg_start, seg_end);
+                        seek_global_throttled(app, ui_time, target_ms, true);
+                    }
+                }
+            }
+
+            if response.dragged()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                if let Some((anchor_x, anchor_vs, anchor_ve)) = app.player_ui.local_pan_anchor {
+                    let dx = pos.x - anchor_x;
+                    let span = anchor_ve.saturating_sub(anchor_vs) as f64;
+                    let delta_ms = if rect.width() > 0.0 {
+                        (-(dx as f64 / rect.width() as f64) * span).round() as i64
+                    } else {
+                        0
+                    };
+                    let (ns, ne) = pan_window_by(anchor_vs, anchor_ve, seg_start, seg_end, delta_ms);
+                    app.player_ui.local_view_start_ms = ns;
+                    app.player_ui.local_view_end_ms = ne;
+                } else if let Some(target) = app.player_ui.local_drag_marker {
+                    let raw_ms =
+                        window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end);
+                    app.player_ui
+                        .drag_marker_to(target, raw_ms, seg_start, seg_end);
+                    let marker_ms = match target {
+                        MarkerTarget::Start => app.player_ui.clip_start_ms,
+                        MarkerTarget::End => app.player_ui.clip_end_ms,
+                    };
+                    seek_global_throttled(app, ui_time, marker_ms, false);
+                } else if response.dragged_by(egui::PointerButton::Primary) {
+                    let target_ms =
+                        window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
+                            .clamp(seg_start, seg_end);
+                    seek_global_throttled(app, ui_time, target_ms, false);
+                }
+            }
+
+            if response.drag_stopped() {
+                if let Some(target) = app.player_ui.local_drag_marker.take() {
+                    let marker_ms = match target {
+                        MarkerTarget::Start => app.player_ui.clip_start_ms,
+                        MarkerTarget::End => app.player_ui.clip_end_ms,
+                    };
+                    seek_global_throttled(app, ui_time, marker_ms, true);
+                }
+                app.player_ui.local_pan_anchor = None;
+            } else if response.clicked()
+                && let Some(pos) = response.interact_pointer_pos()
+                && !shift_held
+                && hit_test_trim_handle(pos.x, visible_in_x, visible_out_x, HANDLE_HIT_RADIUS_PX)
+                    .is_none()
+            {
+                let target_ms =
+                    window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
+                        .clamp(seg_start, seg_end);
+                seek_global_throttled(app, ui_time, target_ms, true);
+            }
+
+            // 4. Thin horizontal pan scrollbar when zoomed in
+            let view_start = app.player_ui.local_view_start_ms;
+            let view_end = app.player_ui.local_view_end_ms;
+            if view_end.saturating_sub(view_start) < seg_span {
+                ui.add_space(3.0);
+                render_local_scrollbar(ui, app, seg_start, seg_end);
+            }
+
+            ui.add_space(6.0);
+
+            // 5. Bottom Precision Trim Strip: In timecode+frame | Clip badge | Out timecode+frame
+            render_precision_trim_strip(ui, app, seg_start, seg_end);
+
+            let at_left_edge = app.player_ui.clip_start_ms <= seg_start && seg_start > 0;
+            let at_right_edge =
+                app.player_ui.clip_end_ms >= seg_end && duration_ms > 0 && seg_end < duration_ms;
+            if !is_fully_downloaded && (at_left_edge || at_right_edge) {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Expand segment with -30s / +30s to widen bounds")
+                        .small()
+                        .color(theme::WARNING),
+                );
             }
         });
-
-        ui.add_space(4.0);
-
-        let is_narrow = ui.available_width() < 420.0;
-
-        // Playback scrubber within active segment
-        let mut seek_ms = app.player_position_ms.clamp(seg_start, seg_end);
-        ui.horizontal(|ui| {
-            ui.label("Seek:");
-            let slider_w = (ui.available_width() - 105.0).max(90.0);
-            ui.style_mut().spacing.slider_width = slider_w;
-            let resp = ui.add(
-                egui::Slider::new(&mut seek_ms, seg_start..=seg_end).show_value(false),
-            );
-            if resp.changed() {
-                app.seek_global(seek_ms);
-            }
-            ui.monospace(ui::format_ms_precise(app.player_position_ms));
-        });
-
-        // Start & End marker rows (responsive wrap when width < 420.0)
-        render_marker_row(
-            ui,
-            app,
-            MarkerTarget::Start,
-            seg_start,
-            seg_end,
-            is_narrow,
-        );
-        render_marker_row(
-            ui,
-            app,
-            MarkerTarget::End,
-            seg_start,
-            seg_end,
-            is_narrow,
-        );
-
-        let at_left_edge = app.player_ui.clip_start_ms <= seg_start && seg_start > 0;
-        let at_right_edge =
-            app.player_ui.clip_end_ms >= seg_end && duration_ms > 0 && seg_end < duration_ms;
-        if !is_fully_downloaded && (at_left_edge || at_right_edge) {
-            ui.colored_label(
-                egui::Color32::LIGHT_YELLOW,
-                "Expand segment with -30s / +30s to widen bounds",
-            );
-        }
-    });
 }
 
-fn render_marker_row(
+fn render_local_scrollbar(
+    ui: &mut egui::Ui,
+    app: &mut TorrNReelApp,
+    seg_start: u64,
+    seg_end: u64,
+) {
+    let seg_span = seg_end.saturating_sub(seg_start);
+    if seg_span == 0 {
+        return;
+    }
+    let view_start = app.player_ui.local_view_start_ms;
+    let view_end = app.player_ui.local_view_end_ms;
+    let view_span = view_end.saturating_sub(view_start);
+
+    let (sb_rect, sb_resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), LOCAL_SCROLLBAR_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(sb_rect);
+    painter.rect_filled(sb_rect, 3.0, theme::BG_INPUT);
+
+    let left_ratio = (view_start.saturating_sub(seg_start) as f32) / (seg_span as f32);
+    let width_ratio = (view_span as f32) / (seg_span as f32);
+    let thumb_w = (width_ratio * sb_rect.width())
+        .max(24.0)
+        .min(sb_rect.width());
+    let max_thumb_x = (sb_rect.max.x - thumb_w).max(sb_rect.min.x);
+    let thumb_x0 = (sb_rect.min.x + left_ratio * sb_rect.width()).clamp(sb_rect.min.x, max_thumb_x);
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_x0, sb_rect.min.y + 1.0),
+        egui::vec2(thumb_w, (sb_rect.height() - 2.0).max(2.0)),
+    );
+    let thumb_color = if sb_resp.hovered() || app.player_ui.local_scrollbar_drag.is_some() {
+        theme::ACCENT_BRIGHT
+    } else {
+        theme::BORDER
+    };
+    painter.rect_filled(thumb_rect, 3.0, thumb_color);
+
+    if sb_resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(pos) = sb_resp.interact_pointer_pos()
+    {
+        if thumb_rect.expand(2.0).contains(pos) {
+            app.player_ui.local_scrollbar_drag = Some((pos.x, view_start, view_end));
+        } else {
+            // Jump view center to clicked position on scrollbar track
+            let center_ms =
+                window_x_to_ms(pos.x, sb_rect.min.x, sb_rect.width(), seg_start, seg_end);
+            let cur_center = view_start + view_span / 2;
+            let delta = center_ms as i64 - cur_center as i64;
+            let (ns, ne) = pan_window_by(view_start, view_end, seg_start, seg_end, delta);
+            app.player_ui.local_view_start_ms = ns;
+            app.player_ui.local_view_end_ms = ne;
+            app.player_ui.local_scrollbar_drag = Some((pos.x, ns, ne));
+        }
+    }
+    if sb_resp.dragged_by(egui::PointerButton::Primary)
+        && let Some((anchor_x, anchor_vs, anchor_ve)) = app.player_ui.local_scrollbar_drag
+        && let Some(pos) = sb_resp.interact_pointer_pos()
+    {
+        let dx = pos.x - anchor_x;
+        let delta_ms = if sb_rect.width() > 0.0 {
+            ((dx as f64 / sb_rect.width() as f64) * seg_span as f64).round() as i64
+        } else {
+            0
+        };
+        let (ns, ne) = pan_window_by(anchor_vs, anchor_ve, seg_start, seg_end, delta_ms);
+        app.player_ui.local_view_start_ms = ns;
+        app.player_ui.local_view_end_ms = ne;
+    }
+    if sb_resp.drag_stopped() {
+        app.player_ui.local_scrollbar_drag = None;
+    } else if sb_resp.clicked()
+        && let Some(pos) = sb_resp.interact_pointer_pos()
+        && !thumb_rect.expand(2.0).contains(pos)
+    {
+        let center_ms = window_x_to_ms(pos.x, sb_rect.min.x, sb_rect.width(), seg_start, seg_end);
+        let cur_center = view_start + view_span / 2;
+        let delta = center_ms as i64 - cur_center as i64;
+        let (ns, ne) = pan_window_by(view_start, view_end, seg_start, seg_end, delta);
+        app.player_ui.local_view_start_ms = ns;
+        app.player_ui.local_view_end_ms = ne;
+    }
+}
+
+fn render_precision_trim_strip(
+    ui: &mut egui::Ui,
+    app: &mut TorrNReelApp,
+    seg_start: u64,
+    seg_end: u64,
+) {
+    let tr = i18n::tr(app.settings.language);
+    let clip_secs = app
+        .player_ui
+        .clip_end_ms
+        .saturating_sub(app.player_ui.clip_start_ms) as f64
+        / 1000.0;
+    let clip_badge_text = i18n::clip_duration_badge(app.settings.language, clip_secs);
+
+    if ui.available_width() < 640.0 {
+        ui.horizontal_wrapped(|ui| {
+            render_precision_marker_control(ui, app, MarkerTarget::Start, seg_start, seg_end);
+            ui.add_space(6.0);
+            badge(ui, &clip_badge_text, BadgeTone::Amber);
+            ui.add_space(6.0);
+            render_precision_marker_control(ui, app, MarkerTarget::End, seg_start, seg_end);
+        });
+    } else {
+        ui.columns(3, |cols| {
+            cols[0].horizontal(|ui| {
+                render_precision_marker_control(ui, app, MarkerTarget::Start, seg_start, seg_end);
+            });
+            cols[1].vertical_centered(|ui| {
+                badge(ui, &clip_badge_text, BadgeTone::Amber);
+            });
+            cols[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // right_to_left renders in reverse visual order if added sequentially;
+                // wrap inside left_to_right so `Out: [time] ◀ ▶` keeps natural order.
+                ui.horizontal(|ui| {
+                    render_precision_marker_control(
+                        ui,
+                        app,
+                        MarkerTarget::End,
+                        seg_start,
+                        seg_end,
+                    );
+                });
+            });
+        });
+    }
+    let _ = tr;
+}
+
+fn render_precision_marker_control(
     ui: &mut egui::Ui,
     app: &mut TorrNReelApp,
     target: MarkerTarget,
     seg_start: u64,
     seg_end: u64,
-    is_narrow: bool,
 ) {
-    let (label, set_label, range_min, range_max, current_val) = match target {
-        MarkerTarget::Start => (
-            "Start:",
-            "Set In [",
-            seg_start,
-            seg_end.saturating_sub(1),
-            app.player_ui.clip_start_ms,
-        ),
-        MarkerTarget::End => (
-            "End:  ",
-            "Set Out ]",
-            seg_start.saturating_add(1).min(seg_end),
-            seg_end,
-            app.player_ui.clip_end_ms,
-        ),
+    let tr = i18n::tr(app.settings.language);
+    let (label, current_val) = match target {
+        MarkerTarget::Start => (tr.in_label, app.player_ui.clip_start_ms),
+        MarkerTarget::End => (tr.out_label, app.player_ui.clip_end_ms),
     };
 
-    let mut slider_val = current_val.clamp(range_min, range_max);
-    let mut step_delta: Option<i32> = None;
-    let mut set_in_out_clicked = false;
-    let mut slider_changed = false;
+    ui.label(egui::RichText::new(format!("{label}:")).color(theme::CLIP_AMBER));
 
-    let draw_slider = |ui: &mut egui::Ui, slider_w: f32, val: &mut u64| -> bool {
-        ui.label(label);
-        ui.style_mut().spacing.slider_width = slider_w;
-        let changed = ui
-            .add(egui::Slider::new(val, range_min..=range_max).show_value(false))
-            .changed();
-        ui.monospace(ui::format_ms_precise(current_val));
-        changed
-    };
-
-    let draw_buttons = |ui: &mut egui::Ui, step: &mut Option<i32>, set_clicked: &mut bool| {
-        if ui.small_button("◀ Frame").clicked() {
-            *step = Some(-1);
+    if app.player_ui.editing_timecode == Some(target) {
+        let edit_resp = ui.add(
+            egui::TextEdit::singleline(&mut app.player_ui.timecode_input)
+                .desired_width(96.0)
+                .font(egui::TextStyle::Monospace),
+        );
+        if app.player_ui.focus_timecode_edit {
+            edit_resp.request_focus();
+            app.player_ui.focus_timecode_edit = false;
         }
-        if ui.small_button("Frame ▶").clicked() {
-            *step = Some(1);
+        let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if escape_pressed {
+            app.player_ui.editing_timecode = None;
+            app.player_ui.timecode_input.clear();
+        } else if enter_pressed && (edit_resp.has_focus() || edit_resp.lost_focus()) {
+            if let Some(parsed_ms) = parse_timecode_ms(&app.player_ui.timecode_input) {
+                app.player_ui
+                    .apply_timecode_edit(target, parsed_ms, seg_start, seg_end);
+                let updated_ms = match target {
+                    MarkerTarget::Start => app.player_ui.clip_start_ms,
+                    MarkerTarget::End => app.player_ui.clip_end_ms,
+                };
+                app.seek_global(updated_ms);
+            }
+            app.player_ui.editing_timecode = None;
+            app.player_ui.timecode_input.clear();
+        } else if edit_resp.lost_focus() {
+            app.player_ui.editing_timecode = None;
+            app.player_ui.timecode_input.clear();
         }
-        if ui.small_button(set_label).clicked() {
-            *set_clicked = true;
-        }
-    };
-
-    if is_narrow {
-        ui.horizontal(|ui| {
-            let slider_w = (ui.available_width() - 140.0).max(80.0);
-            slider_changed = draw_slider(ui, slider_w, &mut slider_val);
-        });
-        ui.horizontal_wrapped(|ui| {
-            draw_buttons(ui, &mut step_delta, &mut set_in_out_clicked);
-        });
     } else {
-        ui.horizontal(|ui| {
-            let slider_w = (ui.available_width() - 310.0).max(90.0);
-            slider_changed = draw_slider(ui, slider_w, &mut slider_val);
-            draw_buttons(ui, &mut step_delta, &mut set_in_out_clicked);
-        });
-    }
-
-    if slider_changed {
-        match target {
-            MarkerTarget::Start => {
-                app.player_ui.clip_start_ms = slider_val;
-                if app.player_ui.clip_end_ms <= slider_val {
-                    app.player_ui.clip_end_ms = (slider_val + 1).min(seg_end);
-                }
-            }
-            MarkerTarget::End => {
-                app.player_ui.clip_end_ms = slider_val;
-                if app.player_ui.clip_start_ms >= slider_val {
-                    app.player_ui.clip_start_ms = slider_val.saturating_sub(1).max(seg_start);
-                }
-            }
+        let tc_text = egui::RichText::new(ui::format_ms_precise(current_val))
+            .monospace()
+            .color(theme::TEXT_PRIMARY);
+        let tc_btn = egui::Button::new(tc_text)
+            .fill(theme::BG_INPUT)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(4));
+        if ui
+            .add(tc_btn)
+            .on_hover_text("Click to edit timecode (HH:MM:SS.mmm)")
+            .clicked()
+        {
+            app.player_ui.editing_timecode = Some(target);
+            app.player_ui.timecode_input = ui::format_ms_precise(current_val);
+            app.player_ui.focus_timecode_edit = true;
         }
     }
 
-    if let Some(delta) = step_delta {
-        app.step_marker_frame(target, current_val, delta);
+    if ghost_button(ui, true, "◀")
+        .on_hover_text("-1 frame")
+        .clicked()
+    {
+        app.step_marker_frame(target, current_val, -1);
     }
-
-    if set_in_out_clicked {
-        match target {
-            MarkerTarget::Start => {
-                app.player_ui
-                    .set_in_at(app.player_position_ms, seg_start, seg_end);
-            }
-            MarkerTarget::End => {
-                app.player_ui
-                    .set_out_at(app.player_position_ms, seg_start, seg_end);
-            }
-        }
+    if ghost_button(ui, true, "▶")
+        .on_hover_text("+1 frame")
+        .clicked()
+    {
+        app.step_marker_frame(target, current_val, 1);
     }
 }
 
@@ -2248,7 +3165,9 @@ fn reveal_file_in_file_manager(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::{
         MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position, clamp_selection_range,
-        ms_to_timeline_x, parse_timecode_ms, sanitize_clip_filename, timeline_x_to_ms,
+        compute_ruler_ticks, hit_test_trim_handle, ms_to_timeline_x, ms_to_window_x,
+        pan_window_by, parse_timecode_ms, sanitize_clip_filename, timeline_x_to_ms,
+        window_x_to_ms, zoom_window_around,
     };
 
     #[test]
@@ -2500,5 +3419,144 @@ mod tests {
             eval_hotkey_with_key(false, true, Key::I, Modifiers::CTRL),
             None
         );
+    }
+
+    #[test]
+    fn local_timeline_zoom_and_pan_stay_within_segment_bounds() {
+        // Zoom in 2x around 50_000 on [0, 100_000]
+        let (s, e) = zoom_window_around(0, 100_000, 0, 100_000, 50_000, 0.5, 2_000);
+        assert_eq!((s, e), (25_000, 75_000));
+
+        // Minimum span clamp (>= 2_000 ms)
+        let (s2, e2) = zoom_window_around(49_000, 51_000, 0, 100_000, 50_000, 0.1, 2_000);
+        assert_eq!(e2 - s2, 2_000);
+
+        // Panning clamps cleanly to segment edges
+        let (ps, pe) = pan_window_by(10_000, 30_000, 0, 100_000, -25_000);
+        assert_eq!((ps, pe), (0, 20_000));
+        let (ps2, pe2) = pan_window_by(80_000, 100_000, 0, 100_000, 15_000);
+        assert_eq!((ps2, pe2), (80_000, 100_000));
+
+        let ticks = compute_ruler_ticks(0, 120_000, 6);
+        assert!(!ticks.is_empty());
+        assert!(ticks.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn window_x_and_ms_roundtrip_and_clamp() {
+        let rect_min_x = 80.0_f32;
+        let rect_width = 600.0_f32;
+        let view_start = 20_000_u64;
+        let view_end = 80_000_u64;
+
+        let mid_x = ms_to_window_x(50_000, rect_min_x, rect_width, view_start, view_end);
+        assert!((mid_x - 380.0).abs() < 0.01, "expected 380.0, got {mid_x}");
+        assert_eq!(
+            window_x_to_ms(mid_x, rect_min_x, rect_width, view_start, view_end),
+            50_000
+        );
+
+        // Out-of-bounds inputs clamp to [view_start, view_end] and [rect_min_x, rect_min_x + rect_width]
+        assert_eq!(
+            window_x_to_ms(rect_min_x - 40.0, rect_min_x, rect_width, view_start, view_end),
+            view_start
+        );
+        assert_eq!(
+            window_x_to_ms(
+                rect_min_x + rect_width + 40.0,
+                rect_min_x,
+                rect_width,
+                view_start,
+                view_end
+            ),
+            view_end
+        );
+        assert_eq!(
+            ms_to_window_x(5_000, rect_min_x, rect_width, view_start, view_end),
+            rect_min_x
+        );
+        assert_eq!(
+            ms_to_window_x(95_000, rect_min_x, rect_width, view_start, view_end),
+            rect_min_x + rect_width
+        );
+
+        for sample_ms in [20_000, 27_500, 41_234, 65_800, 80_000] {
+            let x = ms_to_window_x(sample_ms, rect_min_x, rect_width, view_start, view_end);
+            let rt = window_x_to_ms(x, rect_min_x, rect_width, view_start, view_end);
+            assert!(rt.abs_diff(sample_ms) <= 100);
+        }
+    }
+
+    #[test]
+    fn local_timeline_handle_drag_and_timecode_edit_clamp_within_segment() {
+        let mut ui = PlayerUiState {
+            clip_start_ms: 20_000,
+            clip_end_ms: 40_000,
+            ..Default::default()
+        };
+
+        // Dragging In past Out stops at Out - 1 without moving Out
+        ui.drag_marker_to(MarkerTarget::Start, 45_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (39_999, 40_000));
+
+        // Dragging In below seg_start clamps to seg_start
+        ui.drag_marker_to(MarkerTarget::Start, 2_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (10_000, 40_000));
+
+        // Dragging Out before In stops at In + 1 without moving In
+        ui.drag_marker_to(MarkerTarget::End, 5_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (10_000, 10_001));
+
+        // Dragging Out past seg_end clamps to seg_end
+        ui.drag_marker_to(MarkerTarget::End, 80_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (10_000, 60_000));
+
+        // Inline timecode edit keeps In < Out inside [seg_start, seg_end]
+        ui.apply_timecode_edit(MarkerTarget::Start, 55_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (55_000, 60_000));
+        ui.apply_timecode_edit(MarkerTarget::End, 20_000, 10_000, 60_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (19_999, 20_000));
+
+        // Hit-test selects closest handle within radius 10px
+        assert_eq!(
+            hit_test_trim_handle(105.0, Some(100.0), Some(300.0), 10.0),
+            Some(MarkerTarget::Start)
+        );
+        assert_eq!(
+            hit_test_trim_handle(294.0, Some(100.0), Some(300.0), 10.0),
+            Some(MarkerTarget::End)
+        );
+        assert_eq!(
+            hit_test_trim_handle(200.0, Some(100.0), Some(300.0), 10.0),
+            None
+        );
+
+        // Sync local view across segment load, expand, and long 100% file
+        let mut sync_ui = PlayerUiState {
+            clip_start_ms: 120_000,
+            clip_end_ms: 140_000,
+            ..Default::default()
+        };
+        sync_ui.sync_local_view_to_segment(100_000, 160_000, false, 125_000);
+        assert_eq!(
+            (sync_ui.local_view_start_ms, sync_ui.local_view_end_ms),
+            (100_000, 160_000)
+        );
+        // Expanding full-fitted segment expands view to new bounds
+        sync_ui.sync_local_view_to_segment(70_000, 190_000, false, 125_000);
+        assert_eq!(
+            (sync_ui.local_view_start_ms, sync_ui.local_view_end_ms),
+            (70_000, 190_000)
+        );
+        // Long 100% video (> 5 min) initializes zoomed around markers rather than 1 hour
+        let mut full_ui = PlayerUiState {
+            clip_start_ms: 600_000,
+            clip_end_ms: 620_000,
+            ..Default::default()
+        };
+        full_ui.sync_local_view_to_segment(0, 3_600_000, true, 605_000);
+        assert!(full_ui.local_view_end_ms - full_ui.local_view_start_ms < 3_600_000);
+        assert!(full_ui.local_view_start_ms <= 600_000);
+        assert!(full_ui.local_view_end_ms >= 620_000);
     }
 }
