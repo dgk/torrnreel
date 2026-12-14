@@ -1,8 +1,8 @@
 use crate::clip_exporter::{self, ExportRequest};
 use crate::media_player::{MediaPlayerHandle, PlayerCommand, PlayerEvent};
 use crate::model::{
-    ActiveDownloadTask, AppSettings, ClipRecord, DownloadKind, DownloadStatus, TorrentEntry,
-    TorrentSource, TorrentState, VideoFileState, VideoProbe,
+    ActiveDownloadTask, AppSettings, ClipRecord, DownloadKind, DownloadStatus, SegmentRecord,
+    TorrentEntry, TorrentSource, TorrentState, VideoFileState, VideoProbe,
 };
 use crate::project_store::ProjectStore;
 use crate::subtitle_index::{self, SubtitleCue};
@@ -62,6 +62,64 @@ pub fn should_auto_open_segment(
     active_segment_id.is_none() || (open_when_ready && !user_switched_manually)
 }
 
+/// Action plan for opening a saved clip in the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedClipOpenPlan {
+    SeekFull,
+    SwitchToFull,
+    SeekCurrentSegment,
+    SwitchToSegment(SegmentRecord),
+    FetchRange { start_ms: u64, end_ms: u64 },
+}
+
+/// Computes how [`TorrNReelApp::open_saved_clip`] should load or fetch a saved clip.
+///
+/// Reuses an existing segment only when it covers the full `[clip.start_ms, clip.end_ms]`
+/// range (or when the full video is downloaded).
+pub fn plan_saved_clip_open(
+    v_state: &VideoFileState,
+    active_segment_id: Option<&str>,
+    clip: &ClipRecord,
+    segment_exists: impl Fn(&SegmentRecord) -> bool,
+) -> SavedClipOpenPlan {
+    if v_state.is_fully_downloaded {
+        return if active_segment_id == Some(FULL_DOWNLOAD_SEGMENT_ID) {
+            SavedClipOpenPlan::SeekFull
+        } else {
+            SavedClipOpenPlan::SwitchToFull
+        };
+    }
+
+    if let Some(seg) = v_state.segments.iter().find(|s| {
+        s.start_ms <= clip.start_ms && clip.end_ms <= s.end_ms && segment_exists(s)
+    }) {
+        if active_segment_id == Some(seg.id.as_str()) {
+            SavedClipOpenPlan::SeekCurrentSegment
+        } else {
+            SavedClipOpenPlan::SwitchToSegment(seg.clone())
+        }
+    } else {
+        SavedClipOpenPlan::FetchRange {
+            start_ms: clip.start_ms,
+            end_ms: clip.end_ms,
+        }
+    }
+}
+
+/// Returns `true` only when an async subtitle load still matches the active torrent, video, and selection.
+pub fn should_apply_loaded_subtitles(
+    opened_info_hash: Option<&str>,
+    active_video_id: Option<usize>,
+    selected_subtitle_file_id: Option<usize>,
+    loaded_info_hash: &str,
+    loaded_file_id: usize,
+    loaded_subtitle_file_id: usize,
+) -> bool {
+    opened_info_hash == Some(loaded_info_hash)
+        && active_video_id == Some(loaded_file_id)
+        && selected_subtitle_file_id == Some(loaded_subtitle_file_id)
+}
+
 enum AppAsyncEvent {
     TorrentOpened {
         opened: OpenedTorrent,
@@ -85,6 +143,7 @@ enum AppAsyncEvent {
     },
     SubtitlesLoaded {
         info_hash: String,
+        file_id: usize,
         subtitle_file_id: usize,
         cues: Vec<SubtitleCue>,
     },
@@ -558,7 +617,7 @@ impl TorrNReelApp {
             self.spawn_probe_video(opened.info_hash.clone(), file_id);
         }
         if let Some(sub_id) = sub_file_id {
-            self.spawn_load_subtitles(opened.info_hash, sub_id);
+            self.spawn_load_subtitles(opened.info_hash, file_id, sub_id);
         }
     }
 
@@ -604,7 +663,12 @@ impl TorrNReelApp {
         });
     }
 
-    fn spawn_load_subtitles(&mut self, info_hash: String, subtitle_file_id: usize) {
+    fn spawn_load_subtitles(
+        &mut self,
+        info_hash: String,
+        file_id: usize,
+        subtitle_file_id: usize,
+    ) {
         self.loading_subtitle_file_id = Some(subtitle_file_id);
         let engine = Arc::clone(&self.engine);
         let ui_tx = self.ui_tx.clone();
@@ -624,6 +688,7 @@ impl TorrNReelApp {
                     let cues = subtitle_index::parse_subtitles(&bytes, &ext);
                     let _ = ui_tx.send(AppAsyncEvent::SubtitlesLoaded {
                         info_hash,
+                        file_id,
                         subtitle_file_id,
                         cues,
                     });
@@ -706,6 +771,7 @@ impl TorrNReelApp {
             v.selected_subtitle_file_id = subtitle_file_id;
         }
         self.active_subtitle_file_id = subtitle_file_id;
+        self.loading_subtitle_file_id = None;
         self.active_subtitles.clear();
         self.player_ui.checked_cue_indices.clear();
 
@@ -724,7 +790,7 @@ impl TorrNReelApp {
         });
 
         if let Some(sub_id) = subtitle_file_id {
-            self.spawn_load_subtitles(hash, sub_id);
+            self.spawn_load_subtitles(hash, file_id, sub_id);
         }
     }
 
@@ -906,50 +972,38 @@ impl TorrNReelApp {
             return;
         };
         let fps = v_state.probe.as_ref().map_or(0.0, |p| p.fps);
-
-        if v_state.is_fully_downloaded
-            && let Some(local_path) = self.engine.local_file_path(info_hash, file_id)
-        {
-            if self.active_segment_id.as_deref() == Some(FULL_DOWNLOAD_SEGMENT_ID) {
-                self.seek_global(clip.start_ms);
-            } else {
-                self.switch_to_loaded_file(
-                    info_hash,
-                    file_id,
-                    FULL_DOWNLOAD_SEGMENT_ID.to_string(),
-                    local_path,
-                    0,
-                    fps,
-                    clip.start_ms,
-                    true,
-                );
-            }
-            return;
-        }
-
         let seg_dir = self.store.segments_dir(info_hash);
-        let covering = v_state
-            .segments
-            .iter()
-            .find(|s| {
-                s.start_ms <= clip.start_ms
-                    && clip.end_ms <= s.end_ms
-                    && seg_dir.join(&s.file_name).is_file()
-            })
-            .or_else(|| {
-                crate::chunk_cache::find_covering_segment(&v_state.segments, clip.start_ms)
-                    .filter(|s| seg_dir.join(&s.file_name).is_file())
-            });
+        let plan = plan_saved_clip_open(
+            &v_state,
+            self.active_segment_id.as_deref(),
+            clip,
+            |s| seg_dir.join(&s.file_name).is_file(),
+        );
 
-        if let Some(seg) = covering {
-            let seg_path = seg_dir.join(&seg.file_name);
-            if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
+        match plan {
+            SavedClipOpenPlan::SeekFull | SavedClipOpenPlan::SeekCurrentSegment => {
                 self.seek_global(clip.start_ms);
-            } else {
+            }
+            SavedClipOpenPlan::SwitchToFull => {
+                if let Some(local_path) = self.engine.local_file_path(info_hash, file_id) {
+                    self.switch_to_loaded_file(
+                        info_hash,
+                        file_id,
+                        FULL_DOWNLOAD_SEGMENT_ID.to_string(),
+                        local_path,
+                        0,
+                        fps,
+                        clip.start_ms,
+                        true,
+                    );
+                }
+            }
+            SavedClipOpenPlan::SwitchToSegment(seg) => {
+                let seg_path = seg_dir.join(&seg.file_name);
                 self.switch_to_loaded_file(
                     info_hash,
                     file_id,
-                    seg.id.clone(),
+                    seg.id,
                     seg_path,
                     seg.start_ms,
                     fps,
@@ -957,19 +1011,16 @@ impl TorrNReelApp {
                     true,
                 );
             }
-        } else {
-            let label = format!(
-                "{}–{}",
-                ui::format_ms(clip.start_ms),
-                ui::format_ms(clip.end_ms)
-            );
-            self.spawn_chunk_download_for_active_video(
-                clip.start_ms,
-                clip.end_ms,
-                true,
-                Some(clip.start_ms),
-                label,
-            );
+            SavedClipOpenPlan::FetchRange { start_ms, end_ms } => {
+                let label = format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms));
+                self.spawn_chunk_download_for_active_video(
+                    start_ms,
+                    end_ms,
+                    true,
+                    Some(clip.start_ms),
+                    label,
+                );
+            }
         }
     }
 
@@ -1595,17 +1646,25 @@ impl TorrNReelApp {
             }
             AppAsyncEvent::SubtitlesLoaded {
                 info_hash,
+                file_id,
                 subtitle_file_id,
                 cues,
             } => {
                 if self.loading_subtitle_file_id == Some(subtitle_file_id) {
                     self.loading_subtitle_file_id = None;
                 }
-                if self
-                    .opened_torrent
-                    .as_ref()
-                    .is_some_and(|t| t.info_hash == info_hash)
-                {
+                let opened_hash = self.opened_torrent.as_ref().map(|t| t.info_hash.as_str());
+                let selected_sub = self
+                    .active_video_state()
+                    .and_then(|v| v.selected_subtitle_file_id);
+                if should_apply_loaded_subtitles(
+                    opened_hash,
+                    self.active_video_id,
+                    selected_sub,
+                    &info_hash,
+                    file_id,
+                    subtitle_file_id,
+                ) {
                     self.active_subtitle_file_id = Some(subtitle_file_id);
                     self.active_subtitles = cues;
                 }
@@ -1706,6 +1765,7 @@ impl TorrNReelApp {
                 self.player_ui.apply_step_frame_result(landed_ms, bounds);
             }
             PlayerEvent::Error(msg) => {
+                self.player_ui.pending_step_target = None;
                 self.banner_error = Some(msg);
                 self.cleanup_pending_deletes();
             }
@@ -1843,12 +1903,16 @@ fn sync_opened_torrent_to_store(
 #[cfg(test)]
 mod tests {
     use super::{
-        Screen, back_screen_from_player, initial_screen_for_video_count, should_auto_open_segment,
+        SavedClipOpenPlan, Screen, back_screen_from_player, initial_screen_for_video_count,
+        plan_saved_clip_open, should_apply_loaded_subtitles, should_auto_open_segment,
         sync_opened_torrent_to_store,
     };
-    use crate::model::{FileKind, TorrentFileInfo, TorrentSource};
+    use crate::model::{
+        ClipRecord, FileKind, SegmentRecord, TorrentFileInfo, TorrentSource, VideoFileState,
+    };
     use crate::project_store::ProjectStore;
     use crate::torrent_engine::OpenedTorrent;
+    use chrono::Utc;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -1919,5 +1983,101 @@ mod tests {
         assert_eq!(state2.videos.len(), 1);
         assert_eq!(lib2.len(), 1);
         assert_eq!(lib2[0].added_at, lib1[0].added_at);
+    }
+
+    #[test]
+    fn open_saved_clip_plan_requires_full_segment_coverage_and_never_reuses_partial_segment() {
+        let clip = ClipRecord {
+            id: "clip_1".to_string(),
+            title: "Saved Clip".to_string(),
+            start_ms: 10_000,
+            end_ms: 30_000,
+            audio_stream_index: 0,
+            exported_mp4_path: None,
+            updated_at: Utc::now(),
+        };
+        let partial_seg = SegmentRecord {
+            id: "seg_partial".to_string(),
+            start_ms: 0,
+            end_ms: 20_000,
+            file_name: "file_0_0_20000.mkv".to_string(),
+        };
+        let full_seg = SegmentRecord {
+            id: "seg_full".to_string(),
+            start_ms: 5_000,
+            end_ms: 35_000,
+            file_name: "file_0_5000_35000.mkv".to_string(),
+        };
+
+        let mut v_state = VideoFileState {
+            file_id: 0,
+            relative_path: PathBuf::from("movie.mkv"),
+            size_bytes: 1_000_000,
+            probe: None,
+            selected_subtitle_file_id: None,
+            is_fully_downloaded: false,
+            segments: vec![partial_seg.clone()],
+            clips: vec![clip.clone()],
+        };
+
+        // Partial segment only covering clip.start_ms must NOT be reused; fetch full clip range.
+        assert_eq!(
+            plan_saved_clip_open(&v_state, Some(&partial_seg.id), &clip, |_| true),
+            SavedClipOpenPlan::FetchRange {
+                start_ms: 10_000,
+                end_ms: 30_000
+            }
+        );
+
+        // Segment covering the entire [clip.start_ms, clip.end_ms] is reused.
+        v_state.segments.push(full_seg.clone());
+        assert_eq!(
+            plan_saved_clip_open(&v_state, Some(&partial_seg.id), &clip, |_| true),
+            SavedClipOpenPlan::SwitchToSegment(full_seg.clone())
+        );
+        assert_eq!(
+            plan_saved_clip_open(&v_state, Some(&full_seg.id), &clip, |_| true),
+            SavedClipOpenPlan::SeekCurrentSegment
+        );
+    }
+
+    #[test]
+    fn stale_subtitle_load_does_not_overwrite_none_or_newly_selected_subtitle() {
+        // Explicit None selected -> stale load rejected
+        assert!(!should_apply_loaded_subtitles(
+            Some("abc"),
+            Some(0),
+            None,
+            "abc",
+            0,
+            1
+        ));
+        // User switched to another subtitle (2) while 1 was loading -> rejected
+        assert!(!should_apply_loaded_subtitles(
+            Some("abc"),
+            Some(0),
+            Some(2),
+            "abc",
+            0,
+            1
+        ));
+        // User switched to another video (1) -> rejected
+        assert!(!should_apply_loaded_subtitles(
+            Some("abc"),
+            Some(1),
+            Some(1),
+            "abc",
+            0,
+            1
+        ));
+        // Matching torrent, active video, and selected subtitle -> accepted
+        assert!(should_apply_loaded_subtitles(
+            Some("abc"),
+            Some(0),
+            Some(1),
+            "abc",
+            0,
+            1
+        ));
     }
 }

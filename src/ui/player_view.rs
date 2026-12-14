@@ -31,6 +31,7 @@ pub struct PlayerUiState {
     pub pending_step_target: Option<MarkerTarget>,
     pub timeline_drag_anchor_ms: Option<u64>,
     pub timeline_drag_current_ms: Option<u64>,
+    pub context_chunk_task: Option<(String, String)>,
 }
 
 impl PlayerUiState {
@@ -45,6 +46,7 @@ impl PlayerUiState {
         self.pending_step_target = None;
         self.timeline_drag_anchor_ms = None;
         self.timeline_drag_current_ms = None;
+        self.context_chunk_task = None;
     }
 
     /// Applies a `StepFrameResult::landed_ms` to the marker that requested the frame step.
@@ -474,8 +476,7 @@ fn render_subtitles_panel(
 
     let selected_id = app
         .active_video_state()
-        .and_then(|v| v.selected_subtitle_file_id)
-        .or(app.active_subtitle_file_id);
+        .and_then(|v| v.selected_subtitle_file_id);
 
     let selected_label = selected_id
         .and_then(|id| subtitle_files.iter().find(|f| f.file_id == id))
@@ -673,28 +674,27 @@ fn render_center_area(
     let probe = v_state.as_ref().and_then(|v| v.probe.clone());
     let duration_ms = probe.as_ref().map_or(0, |p| p.duration_ms);
 
-    let clips_height = 175.0;
-    let canvas_height = (ui.available_height() - clips_height).max(160.0);
+    egui::Panel::bottom("player_center_controls")
+        .resizable(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            render_transport_controls(ui, app, probe.as_ref());
+            ui.add_space(6.0);
+            render_global_timeline(
+                ui,
+                app,
+                info_hash,
+                file_id,
+                duration_ms,
+                v_state.as_ref(),
+            );
+            ui.add_space(6.0);
+            render_local_timeline(ui, app, duration_ms, v_state.as_ref());
+        });
 
-    ui.allocate_ui(egui::vec2(ui.available_width(), canvas_height), |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
         render_video_canvas(ui, app, probe.as_ref());
     });
-
-    ui.add_space(6.0);
-    render_transport_controls(ui, app, probe.as_ref());
-
-    ui.add_space(6.0);
-    render_global_timeline(
-        ui,
-        app,
-        info_hash,
-        file_id,
-        duration_ms,
-        v_state.as_ref(),
-    );
-
-    ui.add_space(6.0);
-    render_local_timeline(ui, app, duration_ms, v_state.as_ref());
 }
 
 fn render_video_canvas(
@@ -899,6 +899,14 @@ fn render_global_timeline(
     // 2. Active downloading chunks (striped/pulsing)
     let pulse_t = (ui.input(|i| i.time) * 3.0).sin() * 0.5 + 0.5;
     let pulse_alpha = (110.0 + pulse_t * 95.0) as u8;
+    struct ActiveChunkOverlay {
+        chunk_rect: egui::Rect,
+        cancel_badge: Option<egui::Rect>,
+        task_id: String,
+        label: String,
+        progress: Option<f32>,
+    }
+    let mut active_chunk_overlays: Vec<ActiveChunkOverlay> = Vec::new();
     for task in &app.active_downloads {
         if !task.info_hash.eq_ignore_ascii_case(info_hash) || task.file_id != file_id {
             continue;
@@ -931,14 +939,46 @@ fn render_global_timeline(
                 );
                 sx += stripe_step;
             }
-            if let DownloadStatus::Running { progress } = task.status {
-                let prog_w = chunk_rect.width() * progress.clamp(0.0, 1.0);
-                let prog_rect = egui::Rect::from_min_max(
-                    egui::pos2(chunk_rect.min.x, chunk_rect.max.y - 4.0),
-                    egui::pos2(chunk_rect.min.x + prog_w, chunk_rect.max.y),
+            let progress = match task.status {
+                DownloadStatus::Running { progress } => {
+                    let prog_w = chunk_rect.width() * progress.clamp(0.0, 1.0);
+                    let prog_rect = egui::Rect::from_min_max(
+                        egui::pos2(chunk_rect.min.x, chunk_rect.max.y - 4.0),
+                        egui::pos2(chunk_rect.min.x + prog_w, chunk_rect.max.y),
+                    );
+                    painter.rect_filled(prog_rect, 0.0, egui::Color32::LIGHT_BLUE);
+                    Some(progress)
+                }
+                _ => None,
+            };
+            let cancel_badge = if chunk_rect.width() >= 18.0 {
+                let badge = egui::Rect::from_min_size(
+                    egui::pos2(chunk_rect.max.x - 14.0, chunk_rect.min.y + 1.0),
+                    egui::vec2(13.0, 13.0),
                 );
-                painter.rect_filled(prog_rect, 0.0, egui::Color32::LIGHT_BLUE);
-            }
+                painter.rect_filled(
+                    badge,
+                    2.0,
+                    egui::Color32::from_rgba_unmultiplied(20, 24, 30, 200),
+                );
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::WHITE,
+                );
+                Some(badge)
+            } else {
+                None
+            };
+            active_chunk_overlays.push(ActiveChunkOverlay {
+                chunk_rect,
+                cancel_badge,
+                task_id: task.task_id.clone(),
+                label: format!("{}–{}", ui::format_ms(start_ms), ui::format_ms(end_ms)),
+                progress,
+            });
             ui.ctx().request_repaint();
         }
     }
@@ -1005,16 +1045,36 @@ fn render_global_timeline(
     // Interactions
     if let Some(hover_pos) = response.hover_pos() {
         let hover_ms = timeline_x_to_ms(hover_pos.x, rect.min.x, rect.width(), duration_ms);
+        let hovered_cancel = active_chunk_overlays.iter().find(|c| {
+            c.cancel_badge
+                .is_some_and(|b| b.expand(2.0).contains(hover_pos))
+        });
+        let hovered_chunk = active_chunk_overlays
+            .iter()
+            .find(|c| c.chunk_rect.expand(2.0).contains(hover_pos));
         let hovered_clip = clip_hit_rects
             .iter()
             .find(|(r, _)| r.expand(3.0).contains(hover_pos))
             .map(|(_, c)| c);
-        if let Some(clip) = hovered_clip {
+        if let Some(chunk) = hovered_cancel {
+            response
+                .clone()
+                .on_hover_text(format!("Click × to stop download ({})", chunk.label));
+        } else if let Some(clip) = hovered_clip {
             response.clone().on_hover_text(format!(
                 "Clip: {} ({} – {}) — click to open",
                 clip.title,
                 ui::format_ms(clip.start_ms),
                 ui::format_ms(clip.end_ms)
+            ));
+        } else if let Some(chunk) = hovered_chunk {
+            let pct_txt = chunk
+                .progress
+                .map(|p| format!(" ({:.0}%)", p.clamp(0.0, 1.0) * 100.0))
+                .unwrap_or_default();
+            response.clone().on_hover_text(format!(
+                "Downloading {}{} — click × or right-click to stop",
+                chunk.label, pct_txt
             ));
         } else if let (Some(a_ms), Some(b_ms)) = (
             app.player_ui.timeline_drag_anchor_ms,
@@ -1030,6 +1090,34 @@ fn render_global_timeline(
             ));
         } else {
             response.clone().on_hover_text(ui::format_ms(hover_ms));
+        }
+    }
+
+    if response.secondary_clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        app.player_ui.context_chunk_task = active_chunk_overlays
+            .iter()
+            .find(|c| c.chunk_rect.expand(2.0).contains(pos))
+            .map(|c| (c.task_id.clone(), c.label.clone()));
+    }
+
+    if let Some((ctx_task_id, ctx_label)) = app.player_ui.context_chunk_task.clone() {
+        let mut cancel_from_menu = false;
+        let menu_resp = egui::Popup::context_menu(&response).show(|ui| {
+            if ui
+                .button(format!("Stop download ({ctx_label})"))
+                .clicked()
+            {
+                cancel_from_menu = true;
+                ui.close();
+            }
+        });
+        if cancel_from_menu {
+            app.cancel_download_task(&ctx_task_id);
+            app.player_ui.context_chunk_task = None;
+        } else if menu_resp.is_none() {
+            app.player_ui.context_chunk_task = None;
         }
     }
 
@@ -1093,7 +1181,12 @@ fn render_global_timeline(
     }
 
     if let Some((click_pos, target_ms)) = point_click {
-        if let Some((_, clicked_clip)) = clip_hit_rects
+        if let Some(cancel_chunk) = active_chunk_overlays.iter().find(|c| {
+            c.cancel_badge
+                .is_some_and(|b| b.expand(2.0).contains(click_pos))
+        }) {
+            app.cancel_download_task(&cancel_chunk.task_id);
+        } else if let Some((_, clicked_clip)) = clip_hit_rects
             .iter()
             .find(|(r, _)| r.expand(3.0).contains(click_pos))
         {
@@ -1121,12 +1214,10 @@ fn render_local_timeline(
         return;
     }
 
-    app.player_ui.ensure_markers_within_or_reset(seg_start, seg_end);
-
     let expand_secs = (app.settings.expand_delta_ms / 1000).max(1);
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Local Timeline");
             ui.label(format!(
                 "Segment: {} – {}",
@@ -1175,15 +1266,16 @@ fn render_local_timeline(
 
         ui.add_space(4.0);
 
+        let is_narrow = ui.available_width() < 420.0;
+
         // Playback scrubber within active segment
         let mut seek_ms = app.player_position_ms.clamp(seg_start, seg_end);
         ui.horizontal(|ui| {
             ui.label("Seek:");
-            let slider_w = (ui.available_width() - 95.0).max(120.0);
+            let slider_w = (ui.available_width() - 105.0).max(90.0);
             ui.style_mut().spacing.slider_width = slider_w;
             let resp = ui.add(
-                egui::Slider::new(&mut seek_ms, seg_start..=seg_end)
-                    .show_value(false),
+                egui::Slider::new(&mut seek_ms, seg_start..=seg_end).show_value(false),
             );
             if resp.changed() {
                 app.seek_global(seek_ms);
@@ -1191,78 +1283,23 @@ fn render_local_timeline(
             ui.monospace(ui::format_ms_precise(app.player_position_ms));
         });
 
-        // Start marker row
-        let mut start_ms = app.player_ui.clip_start_ms.clamp(seg_start, seg_end.saturating_sub(1));
-        ui.horizontal(|ui| {
-            ui.label("Start:");
-            let controls_w = 290.0;
-            let slider_w = (ui.available_width() - controls_w).max(100.0);
-            ui.style_mut().spacing.slider_width = slider_w;
-            if ui
-                .add(
-                    egui::Slider::new(&mut start_ms, seg_start..=seg_end.saturating_sub(1))
-                        .show_value(false),
-                )
-                .changed()
-            {
-                app.player_ui.clip_start_ms = start_ms;
-                if app.player_ui.clip_end_ms <= start_ms {
-                    app.player_ui.clip_end_ms = (start_ms + 1).min(seg_end);
-                }
-            }
-            ui.monospace(ui::format_ms_precise(app.player_ui.clip_start_ms));
-            if ui.small_button("◀ Frame").clicked() {
-                app.step_marker_frame(MarkerTarget::Start, app.player_ui.clip_start_ms, -1);
-            }
-            if ui.small_button("Frame ▶").clicked() {
-                app.step_marker_frame(MarkerTarget::Start, app.player_ui.clip_start_ms, 1);
-            }
-            if ui.small_button("Set In [").clicked() {
-                let pos = app
-                    .player_position_ms
-                    .clamp(seg_start, seg_end.saturating_sub(1));
-                app.player_ui.clip_start_ms = pos;
-                if app.player_ui.clip_end_ms <= pos {
-                    app.player_ui.clip_end_ms = (pos + 1_000).min(seg_end);
-                }
-            }
-        });
-
-        // End marker row
-        let min_end = seg_start.saturating_add(1).min(seg_end);
-        let mut end_ms = app.player_ui.clip_end_ms.clamp(min_end, seg_end);
-        ui.horizontal(|ui| {
-            ui.label("End:  ");
-            let controls_w = 290.0;
-            let slider_w = (ui.available_width() - controls_w).max(100.0);
-            ui.style_mut().spacing.slider_width = slider_w;
-            if ui
-                .add(
-                    egui::Slider::new(&mut end_ms, min_end..=seg_end)
-                        .show_value(false),
-                )
-                .changed()
-            {
-                app.player_ui.clip_end_ms = end_ms;
-                if app.player_ui.clip_start_ms >= end_ms {
-                    app.player_ui.clip_start_ms = end_ms.saturating_sub(1).max(seg_start);
-                }
-            }
-            ui.monospace(ui::format_ms_precise(app.player_ui.clip_end_ms));
-            if ui.small_button("◀ Frame").clicked() {
-                app.step_marker_frame(MarkerTarget::End, app.player_ui.clip_end_ms, -1);
-            }
-            if ui.small_button("Frame ▶").clicked() {
-                app.step_marker_frame(MarkerTarget::End, app.player_ui.clip_end_ms, 1);
-            }
-            if ui.small_button("Set Out ]").clicked() {
-                let pos = app.player_position_ms.clamp(min_end, seg_end);
-                app.player_ui.clip_end_ms = pos;
-                if app.player_ui.clip_start_ms >= pos {
-                    app.player_ui.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
-                }
-            }
-        });
+        // Start & End marker rows (responsive wrap when width < 420.0)
+        render_marker_row(
+            ui,
+            app,
+            MarkerTarget::Start,
+            seg_start,
+            seg_end,
+            is_narrow,
+        );
+        render_marker_row(
+            ui,
+            app,
+            MarkerTarget::End,
+            seg_start,
+            seg_end,
+            is_narrow,
+        );
 
         let at_left_edge = app.player_ui.clip_start_ms <= seg_start && seg_start > 0;
         let at_right_edge =
@@ -1274,6 +1311,114 @@ fn render_local_timeline(
             );
         }
     });
+}
+
+fn render_marker_row(
+    ui: &mut egui::Ui,
+    app: &mut TorrNReelApp,
+    target: MarkerTarget,
+    seg_start: u64,
+    seg_end: u64,
+    is_narrow: bool,
+) {
+    let (label, set_label, range_min, range_max, current_val) = match target {
+        MarkerTarget::Start => (
+            "Start:",
+            "Set In [",
+            seg_start,
+            seg_end.saturating_sub(1),
+            app.player_ui.clip_start_ms,
+        ),
+        MarkerTarget::End => (
+            "End:  ",
+            "Set Out ]",
+            seg_start.saturating_add(1).min(seg_end),
+            seg_end,
+            app.player_ui.clip_end_ms,
+        ),
+    };
+
+    let mut slider_val = current_val.clamp(range_min, range_max);
+    let mut step_delta: Option<i32> = None;
+    let mut set_in_out_clicked = false;
+    let mut slider_changed = false;
+
+    let draw_slider = |ui: &mut egui::Ui, slider_w: f32, val: &mut u64| -> bool {
+        ui.label(label);
+        ui.style_mut().spacing.slider_width = slider_w;
+        let changed = ui
+            .add(egui::Slider::new(val, range_min..=range_max).show_value(false))
+            .changed();
+        ui.monospace(ui::format_ms_precise(current_val));
+        changed
+    };
+
+    let draw_buttons = |ui: &mut egui::Ui, step: &mut Option<i32>, set_clicked: &mut bool| {
+        if ui.small_button("◀ Frame").clicked() {
+            *step = Some(-1);
+        }
+        if ui.small_button("Frame ▶").clicked() {
+            *step = Some(1);
+        }
+        if ui.small_button(set_label).clicked() {
+            *set_clicked = true;
+        }
+    };
+
+    if is_narrow {
+        ui.horizontal(|ui| {
+            let slider_w = (ui.available_width() - 140.0).max(80.0);
+            slider_changed = draw_slider(ui, slider_w, &mut slider_val);
+        });
+        ui.horizontal_wrapped(|ui| {
+            draw_buttons(ui, &mut step_delta, &mut set_in_out_clicked);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            let slider_w = (ui.available_width() - 310.0).max(90.0);
+            slider_changed = draw_slider(ui, slider_w, &mut slider_val);
+            draw_buttons(ui, &mut step_delta, &mut set_in_out_clicked);
+        });
+    }
+
+    if slider_changed {
+        match target {
+            MarkerTarget::Start => {
+                app.player_ui.clip_start_ms = slider_val;
+                if app.player_ui.clip_end_ms <= slider_val {
+                    app.player_ui.clip_end_ms = (slider_val + 1).min(seg_end);
+                }
+            }
+            MarkerTarget::End => {
+                app.player_ui.clip_end_ms = slider_val;
+                if app.player_ui.clip_start_ms >= slider_val {
+                    app.player_ui.clip_start_ms = slider_val.saturating_sub(1).max(seg_start);
+                }
+            }
+        }
+    }
+
+    if let Some(delta) = step_delta {
+        app.step_marker_frame(target, current_val, delta);
+    }
+
+    if set_in_out_clicked {
+        let pos = app.player_position_ms.clamp(range_min, range_max);
+        match target {
+            MarkerTarget::Start => {
+                app.player_ui.clip_start_ms = pos;
+                if app.player_ui.clip_end_ms <= pos {
+                    app.player_ui.clip_end_ms = (pos + 1_000).min(seg_end);
+                }
+            }
+            MarkerTarget::End => {
+                app.player_ui.clip_end_ms = pos;
+                if app.player_ui.clip_start_ms >= pos {
+                    app.player_ui.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
+                }
+            }
+        }
+    }
 }
 
 fn render_clips_panel(
