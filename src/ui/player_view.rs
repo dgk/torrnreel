@@ -1,14 +1,18 @@
-use crate::app::{CueCutMode, TorrNReelApp};
+use crate::app::{CueCutMode, ExportJobKind, ExportJobState, TorrNReelApp};
 use crate::chunk_cache;
 use crate::model::{ClipRecord, DownloadKind, DownloadStatus};
 use crate::torrent_engine::TorrentEngine;
 use crate::ui;
-use crate::ui::components::{BadgeTone, badge, empty_state, ghost_button, primary_button};
+use crate::ui::components::{
+    BadgeTone, ConfirmAction, ConfirmActionStyle, ConfirmModalOutcome, badge, card_frame,
+    confirm_modal, danger_button, empty_state, ghost_button, primary_button,
+};
 use crate::ui::{i18n, theme};
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const MIN_TIMELINE_SELECTION_MS: u64 = 1_000;
 const DRAG_THRESHOLD_PX: f32 = 4.0;
@@ -20,6 +24,51 @@ const LOCAL_SCROLLBAR_HEIGHT: f32 = 8.0;
 const MIN_LOCAL_VIEW_SPAN_MS: u64 = 2_000;
 const HANDLE_HIT_RADIUS_PX: f32 = 10.0;
 const LONG_FULL_VIDEO_THRESHOLD_MS: u64 = 300_000;
+const CLIPBOARD_TOAST_DURATION: Duration = Duration::from_secs(3);
+
+/// Primary display status for a saved clip card in [`render_clips_panel`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClipCardStatus {
+    Exporting(f32),
+    PreparingClipboard(f32),
+    Exported,
+    Outdated,
+    Copied,
+    FileMissing,
+    MarkersOnly,
+}
+
+/// Computes the primary display status for `clip`, taking active background jobs into account.
+pub fn clip_card_status(clip: &ClipRecord, export_job: Option<ExportJobState>) -> ClipCardStatus {
+    if let Some(job) = export_job {
+        return match job.kind {
+            ExportJobKind::Export => ClipCardStatus::Exporting(job.progress),
+            ExportJobKind::Clipboard => ClipCardStatus::PreparingClipboard(job.progress),
+        };
+    }
+
+    if !clip.export_outdated
+        && clip
+            .exported_mp4_path
+            .as_deref()
+            .is_some_and(Path::is_file)
+    {
+        return ClipCardStatus::Exported;
+    }
+
+    if clip.copied_to_clipboard {
+        return ClipCardStatus::Copied;
+    }
+
+    if let Some(path) = &clip.exported_mp4_path {
+        if path.is_file() {
+            return ClipCardStatus::Outdated;
+        }
+        return ClipCardStatus::FileMissing;
+    }
+
+    ClipCardStatus::MarkersOnly
+}
 
 /// Identifies which clip marker (`Start` or `End`) initiated a `StepFrame` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +268,7 @@ pub struct PlayerUiState {
     pub local_view_end_ms: u64,
     pub editing_timecode: Option<MarkerTarget>,
     pub timecode_input: String,
+    pub pending_delete_clip_id: Option<String>,
     last_followed_cue_idx: Option<usize>,
     local_view_seg_bounds: Option<(u64, u64)>,
     local_drag_marker: Option<MarkerTarget>,
@@ -249,6 +299,7 @@ impl Default for PlayerUiState {
             local_view_end_ms: 0,
             editing_timecode: None,
             timecode_input: String::new(),
+            pending_delete_clip_id: None,
             last_followed_cue_idx: None,
             local_view_seg_bounds: None,
             local_drag_marker: None,
@@ -281,6 +332,7 @@ impl PlayerUiState {
         self.local_view_end_ms = 0;
         self.editing_timecode = None;
         self.timecode_input.clear();
+        self.pending_delete_clip_id = None;
         self.last_followed_cue_idx = None;
         self.local_view_seg_bounds = None;
         self.local_drag_marker = None;
@@ -3281,100 +3333,173 @@ fn render_precision_marker_control(
     }
 }
 
+fn active_audio_track_summary(app: &TorrNReelApp) -> Option<String> {
+    let probe = app.active_video_state()?.probe.as_ref()?;
+    if probe.audio_tracks.is_empty() {
+        return None;
+    }
+    let idx = app.player_audio_track.min(probe.audio_tracks.len() - 1);
+    Some(format_audio_track_label(idx, &probe.audio_tracks[idx]))
+}
+
+fn render_clip_job_progress(ui: &mut egui::Ui, lang: crate::model::Language, job: ExportJobState) {
+    let clamped = job.progress.clamp(0.0, 1.0);
+    let pct = clamped * 100.0;
+    let text = match job.kind {
+        ExportJobKind::Export => i18n::exporting_progress(lang, pct),
+        ExportJobKind::Clipboard => i18n::preparing_clipboard_progress(lang, pct),
+    };
+    ui.add(egui::ProgressBar::new(clamped).text(text));
+}
+
+fn render_clip_status_badge(
+    ui: &mut egui::Ui,
+    lang: crate::model::Language,
+    status: ClipCardStatus,
+) {
+    let tr = i18n::tr(lang);
+    match status {
+        ClipCardStatus::Exporting(progress) | ClipCardStatus::PreparingClipboard(progress) => {
+            let pct = progress.clamp(0.0, 1.0) * 100.0;
+            badge(ui, &format!("{pct:.0}%"), BadgeTone::Sky);
+        }
+        ClipCardStatus::Exported => badge(ui, tr.status_exported, BadgeTone::Green),
+        ClipCardStatus::Outdated => badge(ui, tr.status_outdated, BadgeTone::Yellow),
+        ClipCardStatus::Copied => badge(ui, tr.status_copied, BadgeTone::Sky),
+        ClipCardStatus::FileMissing => badge(ui, tr.status_file_missing, BadgeTone::Yellow),
+        ClipCardStatus::MarkersOnly => badge(ui, tr.status_markers, BadgeTone::Neutral),
+    }
+}
+
 fn render_clips_panel(
     ui: &mut egui::Ui,
     app: &mut TorrNReelApp,
     info_hash: &str,
     file_id: usize,
 ) {
-    ui.heading("Clips & Export");
-    ui.add_space(4.0);
+    let lang = app.settings.language;
+    let tr = i18n::tr(lang);
+
+    ui.heading(tr.clips_export_title);
+    ui.add_space(6.0);
 
     let start_ms = app.player_ui.clip_start_ms;
     let end_ms = app.player_ui.clip_end_ms;
     let has_valid_range = end_ms > start_ms;
     let clip_dur_ms = end_ms.saturating_sub(start_ms);
 
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    let active_export_job = app
+        .player_ui
+        .editing_clip_id
+        .as_ref()
+        .and_then(|id| app.exporting_clips.get(id).copied());
+    let active_busy = active_export_job.is_some();
+
+    card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
         ui.horizontal(|ui| {
-            ui.label("Title:");
-            ui.add(
-                egui::TextEdit::singleline(&mut app.player_ui.clip_title)
-                    .desired_width((ui.available_width() - 70.0).max(100.0))
-                    .hint_text("Optional clip title"),
-            );
+            ui.label(egui::RichText::new(tr.clip_title_label).color(theme::TEXT_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if app.player_ui.editing_clip_id.is_some()
+                    && ghost_button(ui, true, tr.new_clip).clicked()
+                {
+                    app.player_ui.editing_clip_id = None;
+                    app.player_ui.clip_title.clear();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.player_ui.clip_title)
+                        .desired_width(ui.available_width().max(80.0))
+                        .hint_text(tr.clip_title_hint),
+                );
+            });
         });
 
-        ui.add_space(4.0);
-        ui.monospace(format!(
-            "{} – {} ({:.2} s)",
-            ui::format_ms_precise(start_ms),
-            ui::format_ms_precise(end_ms),
-            clip_dur_ms as f64 / 1000.0
-        ));
-
-        let active_export_progress = app
-            .player_ui
-            .editing_clip_id
-            .as_ref()
-            .and_then(|id| app.exporting_clips.get(id).map(|job| job.progress));
-
         ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} – {}  •  {:.2} s",
+                ui::format_ms_precise(start_ms),
+                ui::format_ms_precise(end_ms),
+                clip_dur_ms as f64 / 1000.0
+            ))
+            .monospace()
+            .color(theme::TEXT_PRIMARY),
+        );
+
+        if let Some(track_label) = active_audio_track_summary(app) {
+            ui.label(
+                egui::RichText::new(format!("{}: {track_label}", tr.audio_label))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(has_valid_range, egui::Button::new("Save Markers"))
-                .clicked()
-            {
+            if ghost_button(ui, has_valid_range, tr.save_markers).clicked() {
                 app.save_active_clip();
             }
-
-            let export_busy = active_export_progress.is_some();
-            if ui
-                .add_enabled(has_valid_range && !export_busy, egui::Button::new("Export MP4"))
-                .clicked()
-            {
+            if primary_button(ui, has_valid_range && !active_busy, tr.export_mp4).clicked() {
                 app.export_active_clip();
             }
-
-            if app.player_ui.editing_clip_id.is_some()
-                && ui.button("New Clip").clicked()
-            {
-                app.player_ui.editing_clip_id = None;
-                app.player_ui.clip_title.clear();
+            if ghost_button(ui, has_valid_range && !active_busy, tr.copy_mp4).clicked() {
+                app.copy_active_clip_to_clipboard();
             }
-
-            if ui.button("Open Folder").clicked() {
+            if ghost_button(ui, true, tr.open_folder).clicked() {
                 let dir = app.store.clips_dir();
-                if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| open_folder_in_file_manager(&dir)) {
+                if let Err(err) =
+                    std::fs::create_dir_all(&dir).and_then(|_| open_folder_in_file_manager(&dir))
+                {
                     app.banner_error = Some(format!("Failed to open export folder: {err}"));
                 }
             }
         });
 
-        if let Some(progress) = active_export_progress {
-            ui.add_space(4.0);
-            ui.add(
-                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                    .text(format!("Exporting MP4: {:.0}%", progress * 100.0)),
-            );
+        if let Some(job) = active_export_job {
+            ui.add_space(6.0);
+            render_clip_job_progress(ui, lang, job);
+        }
+
+        if let Some((msg, shown_at)) = app.clipboard_toast.clone() {
+            let elapsed = shown_at.elapsed();
+            if elapsed >= CLIPBOARD_TOAST_DURATION {
+                app.clipboard_toast = None;
+            } else {
+                ui.add_space(6.0);
+                badge(ui, &msg, BadgeTone::Green);
+                ui.ctx()
+                    .request_repaint_after(CLIPBOARD_TOAST_DURATION.saturating_sub(elapsed));
+            }
         }
     });
-
-    ui.add_space(8.0);
-    ui.strong("Saved Clips");
-    ui.separator();
 
     let clips = app
         .active_video_state()
         .map(|v| v.clips.clone())
         .unwrap_or_default();
 
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.strong(tr.saved_clips_title);
+        if !clips.is_empty() {
+            badge(ui, &i18n::clips_count(lang, clips.len()), BadgeTone::Neutral);
+        }
+    });
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
     if clips.is_empty() {
-        ui.label("No saved clips yet. Set Start / End markers and click Save Markers or Export MP4.");
+        app.player_ui.pending_delete_clip_id = None;
+        empty_state(ui, tr.saved_clips_title, tr.no_saved_clips, None);
         return;
     }
 
     let mut action_jump: Option<ClipRecord> = None;
+    let mut action_preview: Option<ClipRecord> = None;
+    let mut action_copy: Option<String> = None;
+    let mut action_export: Option<ClipRecord> = None;
     let mut action_reveal: Option<PathBuf> = None;
     let mut action_delete: Option<String> = None;
 
@@ -3383,65 +3508,121 @@ fn render_clips_panel(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for clip in &clips {
-                let is_selected = app.player_ui.editing_clip_id.as_deref() == Some(clip.id.as_str());
-                let export_prog = app.exporting_clips.get(&clip.id).map(|job| job.progress);
+                let is_selected =
+                    app.player_ui.editing_clip_id.as_deref() == Some(clip.id.as_str());
+                let export_job = app.exporting_clips.get(&clip.id).copied();
+                let status = clip_card_status(clip, export_job);
                 let dur_s = clip.end_ms.saturating_sub(clip.start_ms) as f64 / 1000.0;
 
                 let frame = if is_selected {
-                    egui::Frame::group(ui.style())
-                        .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 165, 45)))
+                    card_frame(ui).stroke(egui::Stroke::new(1.5, theme::CLIP_AMBER))
                 } else {
-                    egui::Frame::group(ui.style())
+                    card_frame(ui)
                 };
 
                 frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(&clip.title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Delete").clicked() {
-                                action_delete = Some(clip.id.clone());
-                            }
-                            if ui.small_button("Jump").clicked() {
-                                action_jump = Some(clip.clone());
-                            }
-                        });
-                    });
+                    ui.set_width(ui.available_width());
 
-                    ui.small(format!(
-                        "{} – {} ({dur_s:.2} s)",
-                        ui::format_ms_precise(clip.start_ms),
-                        ui::format_ms_precise(clip.end_ms)
-                    ));
-
-                    if let Some(progress) = export_prog {
-                        ui.add(
-                            egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                                .text(format!("Exporting: {:.0}%", progress * 100.0)),
-                        );
-                    } else if let Some(mp4_path) = &clip.exported_mp4_path {
-                        ui.horizontal(|ui| {
-                            if mp4_path.is_file() {
-                                ui.colored_label(egui::Color32::LIGHT_GREEN, "Exported");
-                                if ui.small_button("Reveal File").clicked() {
-                                    action_reveal = Some(mp4_path.clone());
-                                }
-                            } else {
-                                ui.colored_label(
-                                    egui::Color32::YELLOW,
-                                    "Exported file missing on disk",
+                    egui::Sides::new()
+                        .shrink_left()
+                        .truncate()
+                        .show(
+                            ui,
+                            |ui| {
+                                let title_resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&clip.title)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
                                 );
-                            }
-                        });
-                    } else {
-                        ui.small("Not exported yet");
+                                if clip.title.chars().count() > 28 {
+                                    title_resp.on_hover_text(&clip.title);
+                                }
+                            },
+                            |ui| {
+                                render_clip_status_badge(ui, lang, status);
+                            },
+                        );
+
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} – {}  •  {dur_s:.2} s",
+                            ui::format_ms_precise(clip.start_ms),
+                            ui::format_ms_precise(clip.end_ms)
+                        ))
+                        .monospace()
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
+
+                    if let Some(job) = export_job {
+                        ui.add_space(6.0);
+                        render_clip_job_progress(ui, lang, job);
                     }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let card_busy = export_job.is_some();
+
+                        if ghost_button(ui, true, tr.jump).clicked() {
+                            action_jump = Some(clip.clone());
+                        }
+                        if ghost_button(ui, true, "▶")
+                            .on_hover_text(tr.preview_clip_button)
+                            .clicked()
+                        {
+                            action_preview = Some(clip.clone());
+                        }
+                        if ghost_button(ui, !card_busy, tr.copy_mp4).clicked() {
+                            action_copy = Some(clip.id.clone());
+                        }
+
+                        if let Some(mp4_path) = clip.exported_mp4_path.as_ref().filter(|p| p.is_file())
+                            && ghost_button(ui, true, tr.reveal_file).clicked()
+                        {
+                            action_reveal = Some(mp4_path.clone());
+                        }
+
+                        if !matches!(
+                            status,
+                            ClipCardStatus::Exported
+                                | ClipCardStatus::Exporting(_)
+                                | ClipCardStatus::PreparingClipboard(_)
+                        ) {
+                            let label = if clip.exported_mp4_path.is_some() {
+                                tr.reexport_mp4
+                            } else {
+                                tr.export_mp4
+                            };
+                            if ghost_button(ui, true, label).clicked() {
+                                action_export = Some(clip.clone());
+                            }
+                        }
+
+                        if danger_button(ui, true, tr.delete).clicked() {
+                            action_delete = Some(clip.id.clone());
+                        }
+                    });
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
         });
 
     if let Some(clip) = action_jump {
         app.open_saved_clip(info_hash, file_id, &clip);
+    }
+    if let Some(clip) = action_preview {
+        app.open_saved_clip(info_hash, file_id, &clip);
+        app.start_clip_preview();
+    }
+    if let Some(clip_id) = action_copy {
+        app.copy_saved_clip_to_clipboard(&clip_id);
+    }
+    if let Some(clip) = action_export {
+        app.open_saved_clip(info_hash, file_id, &clip);
+        app.export_active_clip();
     }
     if let Some(path) = action_reveal
         && let Err(err) = reveal_file_in_file_manager(&path)
@@ -3449,7 +3630,37 @@ fn render_clips_panel(
         app.banner_error = Some(format!("Failed to reveal file: {err}"));
     }
     if let Some(clip_id) = action_delete {
-        app.delete_clip(&clip_id);
+        app.player_ui.pending_delete_clip_id = Some(clip_id);
+    }
+
+    if let Some(target_clip_id) = app.player_ui.pending_delete_clip_id.clone() {
+        if let Some(target_clip) = clips.iter().find(|c| c.id == target_clip_id) {
+            let body = i18n::delete_clip_body(lang, &target_clip.title);
+            let actions = [ConfirmAction {
+                label: tr.delete_clip_confirm_button,
+                style: ConfirmActionStyle::Danger,
+            }];
+            match confirm_modal(
+                ui.ctx(),
+                "player_delete_clip_modal",
+                tr.delete_clip_modal_title,
+                &body,
+                tr.cancel,
+                &actions,
+            ) {
+                ConfirmModalOutcome::Open => {}
+                ConfirmModalOutcome::Cancelled => {
+                    app.player_ui.pending_delete_clip_id = None;
+                }
+                ConfirmModalOutcome::Action(0) => {
+                    app.player_ui.pending_delete_clip_id = None;
+                    app.delete_clip(&target_clip_id);
+                }
+                ConfirmModalOutcome::Action(_) => {}
+            }
+        } else {
+            app.player_ui.pending_delete_clip_id = None;
+        }
     }
 }
 
@@ -3496,12 +3707,15 @@ fn reveal_file_in_file_manager(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position, build_cue_text_job,
-        clamp_selection_range, compute_ruler_ticks, cue_marker_bounds,
-        find_case_insensitive_ranges, hit_test_trim_handle, ms_to_timeline_x, ms_to_window_x,
-        pan_window_by, parse_timecode_ms, sanitize_clip_filename, timeline_x_to_ms,
-        window_x_to_ms, zoom_window_around,
+        ClipCardStatus, MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position,
+        build_cue_text_job, clamp_selection_range, clip_card_status, compute_ruler_ticks,
+        cue_marker_bounds, find_case_insensitive_ranges, hit_test_trim_handle, ms_to_timeline_x,
+        ms_to_window_x, pan_window_by, parse_timecode_ms, sanitize_clip_filename,
+        timeline_x_to_ms, window_x_to_ms, zoom_window_around,
     };
+    use crate::app::{ExportJobKind, ExportJobState};
+    use crate::model::ClipRecord;
+    use chrono::Utc;
 
     #[test]
     fn player_ui_state_applies_step_frame_and_preserves_overlapping_markers() {
@@ -3965,5 +4179,87 @@ mod tests {
         assert_eq!(job.text, "Line one\nHello world!");
         assert_eq!(job.sections.len(), 3);
         assert_eq!(job.sections[1].format.color, crate::ui::theme::CLIP_AMBER);
+    }
+
+    #[test]
+    fn clip_card_status_distinguishes_exported_outdated_copied_missing_and_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_mp4 = tmp.path().join("clip.mp4");
+        std::fs::write(&existing_mp4, b"mp4").unwrap();
+        let missing_mp4 = tmp.path().join("missing.mp4");
+
+        let base = ClipRecord {
+            id: "1".into(),
+            title: "T".into(),
+            start_ms: 0,
+            end_ms: 1000,
+            audio_stream_index: 0,
+            exported_mp4_path: None,
+            export_outdated: false,
+            copied_to_clipboard: false,
+            updated_at: Utc::now(),
+        };
+        assert_eq!(clip_card_status(&base, None), ClipCardStatus::MarkersOnly);
+
+        let mut copied = base.clone();
+        copied.copied_to_clipboard = true;
+        assert_eq!(clip_card_status(&copied, None), ClipCardStatus::Copied);
+
+        let mut exported = base.clone();
+        exported.exported_mp4_path = Some(existing_mp4.clone());
+        assert_eq!(clip_card_status(&exported, None), ClipCardStatus::Exported);
+
+        let mut outdated = exported.clone();
+        outdated.export_outdated = true;
+        assert_eq!(clip_card_status(&outdated, None), ClipCardStatus::Outdated);
+
+        let mut missing = base.clone();
+        missing.exported_mp4_path = Some(missing_mp4);
+        assert_eq!(clip_card_status(&missing, None), ClipCardStatus::FileMissing);
+    }
+
+    #[test]
+    fn clip_card_status_reflects_active_export_and_clipboard_jobs() {
+        let clip = ClipRecord {
+            id: "1".into(),
+            title: "T".into(),
+            start_ms: 0,
+            end_ms: 1000,
+            audio_stream_index: 0,
+            exported_mp4_path: None,
+            export_outdated: false,
+            copied_to_clipboard: false,
+            updated_at: Utc::now(),
+        };
+        assert_eq!(
+            clip_card_status(
+                &clip,
+                Some(ExportJobState {
+                    kind: ExportJobKind::Export,
+                    progress: 0.45,
+                })
+            ),
+            ClipCardStatus::Exporting(0.45)
+        );
+        assert_eq!(
+            clip_card_status(
+                &clip,
+                Some(ExportJobState {
+                    kind: ExportJobKind::Clipboard,
+                    progress: 0.75,
+                })
+            ),
+            ClipCardStatus::PreparingClipboard(0.75)
+        );
+    }
+
+    #[test]
+    fn player_ui_state_resets_pending_delete_clip_id() {
+        let mut state = PlayerUiState {
+            pending_delete_clip_id: Some("clip-1".to_string()),
+            ..PlayerUiState::default()
+        };
+        state.reset_for_video();
+        assert_eq!(state.pending_delete_clip_id, None);
     }
 }
