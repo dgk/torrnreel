@@ -251,6 +251,68 @@ pub fn should_auto_select_embedded_subtitle(
         && video.selected_embedded_subtitle_index.is_none()
 }
 
+/// Action mode for quick-cutting clip markers from a subtitle cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueCutMode {
+    SetIn,
+    SetOut,
+    WholeClip,
+}
+
+/// Deferred subtitle-cue marker action awaiting a chunk/segment load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCueAction {
+    pub mode: CueCutMode,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Returns `true` when `[seg_start, seg_end]` already covers the boundary(ies) needed by `action`.
+pub fn active_segment_covers_cue_action(
+    action: PendingCueAction,
+    seg_start: u64,
+    seg_end: u64,
+) -> bool {
+    if seg_end <= seg_start {
+        return false;
+    }
+    match action.mode {
+        CueCutMode::SetIn => seg_start <= action.start_ms && action.start_ms <= seg_end,
+        CueCutMode::SetOut => seg_start <= action.end_ms && action.end_ms <= seg_end,
+        CueCutMode::WholeClip => seg_start <= action.start_ms && action.end_ms <= seg_end,
+    }
+}
+
+/// Applies a [`PendingCueAction`] onto `player_ui` markers within `[seg_start, seg_end]`,
+/// returning the playhead seek timestamp in milliseconds when applied.
+pub fn apply_pending_cue_to_ui(
+    player_ui: &mut PlayerUiState,
+    action: PendingCueAction,
+    seg_start: u64,
+    seg_end: u64,
+) -> Option<u64> {
+    if seg_end <= seg_start {
+        return None;
+    }
+    match action.mode {
+        CueCutMode::SetIn => {
+            player_ui.set_in_at(action.start_ms, seg_start, seg_end);
+            Some(player_ui.clip_start_ms)
+        }
+        CueCutMode::SetOut => {
+            player_ui.set_out_at(action.end_ms, seg_start, seg_end);
+            Some(player_ui.clip_end_ms)
+        }
+        CueCutMode::WholeClip => {
+            let s = action.start_ms.clamp(seg_start, seg_end.saturating_sub(1));
+            let e = action.end_ms.clamp(s.saturating_add(1), seg_end);
+            player_ui.clip_start_ms = s;
+            player_ui.clip_end_ms = e;
+            Some(s)
+        }
+    }
+}
+
 /// Returns `true` if `active_downloads` already has a chunk download for `(info_hash, file_id)`
 /// covering `[start_ms, end_ms]` with compatible auto-open semantics.
 pub fn has_covering_active_chunk(
@@ -363,6 +425,7 @@ pub struct TorrNReelApp {
     pub probe_error: Option<String>,
     pub player_ui: PlayerUiState,
     pub pending_open_target_ms: Option<(String, u64)>,
+    pub pending_cue_action: Option<PendingCueAction>,
     pub pending_segment_deletes: Vec<PathBuf>,
     pub exporting_clips: HashMap<String, ExportJobState>,
     pub clipboard_toast: Option<(String, Instant)>,
@@ -435,6 +498,7 @@ impl TorrNReelApp {
             probe_error: None,
             player_ui: PlayerUiState::default(),
             pending_open_target_ms: None,
+            pending_cue_action: None,
             pending_segment_deletes: Vec::new(),
             exporting_clips: HashMap::new(),
             clipboard_toast: None,
@@ -660,6 +724,7 @@ impl TorrNReelApp {
         self.user_switched_manually = false;
         self.pending_single_open_task = None;
         self.pending_open_target_ms = None;
+        self.pending_cue_action = None;
         self.active_subtitles.clear();
         self.active_subtitle_source = None;
         self.loading_subtitle_source = None;
@@ -731,6 +796,7 @@ impl TorrNReelApp {
         self.user_switched_manually = false;
         self.pending_single_open_task = None;
         self.pending_open_target_ms = None;
+        self.pending_cue_action = None;
         self.texture = None;
         self.player_playing = false;
         self.player_position_ms = 0;
@@ -1256,6 +1322,7 @@ impl TorrNReelApp {
         self.active_downloads.retain(|t| t.task_id != task_id);
         if self.pending_single_open_task.as_deref() == Some(task_id) {
             self.pending_single_open_task = None;
+            self.pending_cue_action = None;
         }
         if self
             .pending_open_target_ms
@@ -1352,8 +1419,89 @@ impl TorrNReelApp {
         }
     }
 
+    /// Applies `Set In`, `Set Out`, or `Use as Clip` from a subtitle cue, seeking immediately
+    /// when covered by the active segment or fetching/switching segments with `pending_cue_action`.
+    pub fn apply_cue_cut_action(
+        &mut self,
+        info_hash: &str,
+        file_id: usize,
+        mode: CueCutMode,
+        cue_start_ms: u64,
+        cue_end_ms: u64,
+    ) {
+        self.pending_cue_action = None;
+        if self
+            .opened_torrent
+            .as_ref()
+            .is_none_or(|t| t.info_hash != info_hash)
+            || self.active_video_id != Some(file_id)
+        {
+            return;
+        }
+        let Some(v_state) = self.active_video_state().cloned() else {
+            return;
+        };
+        let duration_ms = v_state.probe.as_ref().map_or(0, |p| p.duration_ms);
+        let (padded_start, padded_end) = crate::ui::player_view::cue_marker_bounds(
+            cue_start_ms,
+            cue_end_ms,
+            self.settings.cue_padding_ms,
+            duration_ms,
+        );
+        let action = PendingCueAction {
+            mode,
+            start_ms: padded_start,
+            end_ms: padded_end,
+        };
+
+        if let Some((seg_start, seg_end)) = self.active_segment_bounds()
+            && active_segment_covers_cue_action(action, seg_start, seg_end)
+        {
+            if let Some(seek_ms) =
+                apply_pending_cue_to_ui(&mut self.player_ui, action, seg_start, seg_end)
+            {
+                self.seek_global(seek_ms);
+            }
+            return;
+        }
+
+        let target_ms = match mode {
+            CueCutMode::SetIn => padded_start,
+            CueCutMode::SetOut => padded_end,
+            CueCutMode::WholeClip => {
+                if let Some((seg_start, seg_end)) = self.active_segment_bounds()
+                    && seg_start <= padded_start
+                    && padded_start <= seg_end
+                    && padded_end > seg_end
+                {
+                    padded_end
+                } else {
+                    padded_start
+                }
+            }
+        };
+
+        self.pending_cue_action = Some(action);
+        self.jump_or_fetch_at(info_hash, file_id, target_ms, true);
+
+        if let Some((seg_start, seg_end)) = self.active_segment_bounds()
+            && seg_start <= target_ms
+            && target_ms <= seg_end
+            && let Some(pending) = self.pending_cue_action.take()
+        {
+            if let Some(seek_ms) =
+                apply_pending_cue_to_ui(&mut self.player_ui, pending, seg_start, seg_end)
+            {
+                self.seek_global(seek_ms);
+            }
+        } else if self.pending_single_open_task.is_none() {
+            self.pending_cue_action = None;
+        }
+    }
+
     /// Loads a saved clip into the editor and switches/downloads its covering segment.
     pub fn open_saved_clip(&mut self, info_hash: &str, file_id: usize, clip: &ClipRecord) {
+        self.pending_cue_action = None;
         self.stop_clip_preview();
         self.player_ui.editing_clip_id = Some(clip.id.clone());
         self.player_ui.clip_title = clip.title.clone();
@@ -1983,17 +2131,6 @@ impl TorrNReelApp {
                             .store
                             .segments_dir(&info_hash)
                             .join(&outcome.segment.file_name);
-                        let initial_pos = if outcome.currently_open_was_absorbed {
-                            Some(self.player_position_ms)
-                        } else {
-                            Some(
-                                target_pos
-                                    .map(|t| t.clamp(outcome.segment.start_ms, outcome.segment.end_ms))
-                                    .unwrap_or(outcome.segment.start_ms),
-                            )
-                        };
-                        let auto_play = outcome.currently_open_was_absorbed && self.player_playing;
-
                         if outcome.currently_open_was_absorbed {
                             self.player_ui
                                 .init_markers_if_unset(outcome.segment.start_ms, outcome.segment.end_ms);
@@ -2004,6 +2141,35 @@ impl TorrNReelApp {
                                     .ensure_markers_within_or_reset(outcome.segment.start_ms, outcome.segment.end_ms);
                             }
                         }
+
+                        let cue_seek_ms = if is_pending_single_open {
+                            self.pending_cue_action.take().and_then(|action| {
+                                apply_pending_cue_to_ui(
+                                    &mut self.player_ui,
+                                    action,
+                                    outcome.segment.start_ms,
+                                    outcome.segment.end_ms,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let initial_pos = if let Some(seek_ms) = cue_seek_ms {
+                            Some(seek_ms)
+                        } else if outcome.currently_open_was_absorbed {
+                            Some(self.player_position_ms)
+                        } else {
+                            Some(
+                                target_pos
+                                    .map(|t| t.clamp(outcome.segment.start_ms, outcome.segment.end_ms))
+                                    .unwrap_or(outcome.segment.start_ms),
+                            )
+                        };
+                        let auto_play = if cue_seek_ms.is_some() {
+                            false
+                        } else {
+                            outcome.currently_open_was_absorbed && self.player_playing
+                        };
 
                         self.active_segment_id = Some(outcome.segment.id.clone());
                         self.engine.set_currently_open_segment(
@@ -2018,6 +2184,8 @@ impl TorrNReelApp {
                             initial_global_ms: initial_pos,
                             auto_play,
                         });
+                    } else if is_pending_single_open {
+                        self.pending_cue_action = None;
                     }
                 }
             }
@@ -2025,6 +2193,7 @@ impl TorrNReelApp {
                 self.active_downloads.retain(|t| t.task_id != task_id);
                 if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
                     self.pending_single_open_task = None;
+                    self.pending_cue_action = None;
                 }
                 if self
                     .pending_open_target_ms
@@ -2040,6 +2209,7 @@ impl TorrNReelApp {
                 self.active_downloads.retain(|t| t.task_id != task_id);
                 if self.pending_single_open_task.as_deref() == Some(task_id.as_str()) {
                     self.pending_single_open_task = None;
+                    self.pending_cue_action = None;
                 }
                 if self
                     .pending_open_target_ms
@@ -2074,8 +2244,18 @@ impl TorrNReelApp {
                         self.player_ui
                             .init_markers_if_unset(0, 30_000.min(duration_ms));
                     }
+                    let cue_seek_ms = if duration_ms > 0 {
+                        self.pending_cue_action.take().and_then(|action| {
+                            apply_pending_cue_to_ui(&mut self.player_ui, action, 0, duration_ms)
+                        })
+                    } else {
+                        self.pending_cue_action = None;
+                        None
+                    };
                     let keep_pos = self.active_segment_id.as_ref().map(|_| self.player_position_ms);
-                    let keep_playing = self.active_segment_id.is_some() && self.player_playing;
+                    let keep_playing = cue_seek_ms.is_none()
+                        && self.active_segment_id.is_some()
+                        && self.player_playing;
                     self.active_segment_id = Some(FULL_DOWNLOAD_SEGMENT_ID.to_string());
                     self.engine
                         .set_currently_open_segment(&info_hash, file_id, None);
@@ -2083,7 +2263,7 @@ impl TorrNReelApp {
                         path: local_path,
                         segment_start_ms: 0,
                         fps,
-                        initial_global_ms: keep_pos.or(Some(0)),
+                        initial_global_ms: cue_seek_ms.or(keep_pos).or(Some(0)),
                         auto_play: keep_playing,
                     });
                 }
@@ -2116,6 +2296,8 @@ impl TorrNReelApp {
                 self.active_segment_id = None;
                 self.user_switched_manually = false;
                 self.pending_single_open_task = None;
+                self.pending_open_target_ms = None;
+                self.pending_cue_action = None;
                 self.clipboard_toast = None;
 
                 if next_screen == Screen::Player
@@ -2555,7 +2737,8 @@ fn sync_opened_torrent_to_store(
 #[cfg(test)]
 mod tests {
     use super::{
-        ClipboardCopyPlan, SavedClipOpenPlan, Screen, SubtitleSource, await_pending_closes,
+        ClipboardCopyPlan, CueCutMode, PendingCueAction, SavedClipOpenPlan, Screen, SubtitleSource,
+        active_segment_covers_cue_action, apply_pending_cue_to_ui, await_pending_closes,
         back_screen_from_player, has_covering_active_chunk, initial_screen_for_video_count,
         mark_clip_copied_to_clipboard, mark_clip_exported, plan_clipboard_copy,
         plan_saved_clip_open, selected_subtitle_source, should_apply_loaded_subtitles,
@@ -3039,5 +3222,61 @@ mod tests {
             plan_clipboard_copy(&clip, cache_path.clone(), |_| false),
             ClipboardCopyPlan::EncodeToCache(cache_path)
         );
+    }
+
+    #[test]
+    fn pending_cue_action_applies_set_in_set_out_and_whole_clip_on_segment_open() {
+        let mut ui = crate::ui::player_view::PlayerUiState::default();
+        ui.clip_start_ms = 10_000;
+        ui.clip_end_ms = 25_000;
+
+        // SetIn updates In marker and returns seek position at new In
+        let set_in = PendingCueAction {
+            mode: CueCutMode::SetIn,
+            start_ms: 12_000,
+            end_ms: 15_000,
+        };
+        assert_eq!(
+            apply_pending_cue_to_ui(&mut ui, set_in, 10_000, 40_000),
+            Some(12_000)
+        );
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (12_000, 25_000));
+
+        // SetOut from a later cue updates Out marker while preserving In
+        let set_out = PendingCueAction {
+            mode: CueCutMode::SetOut,
+            start_ms: 28_000,
+            end_ms: 33_000,
+        };
+        assert_eq!(
+            apply_pending_cue_to_ui(&mut ui, set_out, 10_000, 40_000),
+            Some(33_000)
+        );
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (12_000, 33_000));
+
+        // WholeClip replaces both In and Out clamped to segment bounds and seeks to In
+        let whole = PendingCueAction {
+            mode: CueCutMode::WholeClip,
+            start_ms: 8_000,
+            end_ms: 42_000,
+        };
+        assert_eq!(
+            apply_pending_cue_to_ui(&mut ui, whole, 10_000, 40_000),
+            Some(10_000)
+        );
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (10_000, 40_000));
+
+        // Coverage check distinguishes single-boundary vs whole-clip requirements
+        assert!(active_segment_covers_cue_action(set_in, 10_000, 40_000));
+        assert!(!active_segment_covers_cue_action(whole, 10_000, 40_000));
+        assert!(active_segment_covers_cue_action(
+            PendingCueAction {
+                mode: CueCutMode::WholeClip,
+                start_ms: 12_000,
+                end_ms: 33_000,
+            },
+            10_000,
+            40_000
+        ));
     }
 }

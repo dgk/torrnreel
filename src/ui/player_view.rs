@@ -1,4 +1,4 @@
-use crate::app::TorrNReelApp;
+use crate::app::{CueCutMode, TorrNReelApp};
 use crate::chunk_cache;
 use crate::model::{ClipRecord, DownloadKind, DownloadStatus};
 use crate::torrent_engine::TorrentEngine;
@@ -200,9 +200,10 @@ pub fn apply_preview_position(
 }
 
 /// Ephemeral UI state owned by Level 3 `PlayerView`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PlayerUiState {
     pub subtitle_query: String,
+    pub follow_subtitles: bool,
     pub checked_cue_indices: HashSet<usize>,
     pub clip_title: String,
     pub clip_start_ms: u64,
@@ -218,6 +219,7 @@ pub struct PlayerUiState {
     pub local_view_end_ms: u64,
     pub editing_timecode: Option<MarkerTarget>,
     pub timecode_input: String,
+    last_followed_cue_idx: Option<usize>,
     local_view_seg_bounds: Option<(u64, u64)>,
     local_drag_marker: Option<MarkerTarget>,
     local_scrub_active: bool,
@@ -227,10 +229,43 @@ pub struct PlayerUiState {
     last_live_seek_at: Option<(f64, u64)>,
 }
 
+impl Default for PlayerUiState {
+    fn default() -> Self {
+        Self {
+            subtitle_query: String::new(),
+            follow_subtitles: true,
+            checked_cue_indices: HashSet::new(),
+            clip_title: String::new(),
+            clip_start_ms: 0,
+            clip_end_ms: 0,
+            editing_clip_id: None,
+            pending_step_target: None,
+            timeline_drag_anchor_ms: None,
+            timeline_drag_current_ms: None,
+            context_chunk_task: None,
+            preview_playing: false,
+            preview_loop: false,
+            local_view_start_ms: 0,
+            local_view_end_ms: 0,
+            editing_timecode: None,
+            timecode_input: String::new(),
+            last_followed_cue_idx: None,
+            local_view_seg_bounds: None,
+            local_drag_marker: None,
+            local_scrub_active: false,
+            local_pan_anchor: None,
+            local_scrollbar_drag: None,
+            focus_timecode_edit: false,
+            last_live_seek_at: None,
+        }
+    }
+}
+
 impl PlayerUiState {
     /// Resets transient Level 3 UI state when switching to a different video.
     pub fn reset_for_video(&mut self) {
         self.subtitle_query.clear();
+        self.follow_subtitles = true;
         self.checked_cue_indices.clear();
         self.clip_title.clear();
         self.clip_start_ms = 0;
@@ -246,6 +281,7 @@ impl PlayerUiState {
         self.local_view_end_ms = 0;
         self.editing_timecode = None;
         self.timecode_input.clear();
+        self.last_followed_cue_idx = None;
         self.local_view_seg_bounds = None;
         self.local_drag_marker = None;
         self.local_scrub_active = false;
@@ -1167,6 +1203,136 @@ fn render_top_bar(
     false
 }
 
+/// Computes padded `(start_ms, end_ms)` clip bounds from a subtitle cue, clamped to `duration_ms`.
+pub fn cue_marker_bounds(
+    cue_start_ms: u64,
+    cue_end_ms: u64,
+    padding_ms: u64,
+    duration_ms: u64,
+) -> (u64, u64) {
+    let raw_start = cue_start_ms.saturating_sub(padding_ms);
+    let raw_end = cue_end_ms.max(cue_start_ms).saturating_add(padding_ms);
+    if duration_ms == 0 {
+        return (raw_start, raw_end.max(raw_start.saturating_add(1)));
+    }
+    let start = raw_start.min(duration_ms.saturating_sub(1));
+    let end = raw_end.clamp(start.saturating_add(1), duration_ms);
+    (start, end)
+}
+
+fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let query_lower: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut char_iter = text.char_indices().peekable();
+    while let Some(&(start_byte, _)) = char_iter.peek() {
+        let rest = &text[start_byte..];
+        let mut q_idx = 0usize;
+        let mut match_end_byte: Option<usize> = None;
+        for (rel_byte, ch) in rest.char_indices() {
+            let mut matched_all = true;
+            for lc in ch.to_lowercase() {
+                if q_idx < query_lower.len() && lc == query_lower[q_idx] {
+                    q_idx += 1;
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            }
+            if !matched_all {
+                break;
+            }
+            if q_idx == query_lower.len() {
+                match_end_byte = Some(start_byte + rel_byte + ch.len_utf8());
+                break;
+            }
+        }
+        if let Some(end_byte) = match_end_byte {
+            ranges.push((start_byte, end_byte));
+            while let Some(&(b, _)) = char_iter.peek() {
+                if b < end_byte {
+                    char_iter.next();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            char_iter.next();
+        }
+    }
+    ranges
+}
+
+fn build_cue_text_job(
+    text: &str,
+    query: &str,
+    font_id: &egui::FontId,
+    base_color: egui::Color32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width.max(40.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let normal_fmt = egui::TextFormat {
+        font_id: font_id.clone(),
+        color: base_color,
+        ..Default::default()
+    };
+    let highlight_fmt = egui::TextFormat {
+        font_id: font_id.clone(),
+        color: theme::CLIP_AMBER,
+        background: egui::Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 48),
+        underline: egui::Stroke::new(1.0, theme::CLIP_AMBER),
+        ..Default::default()
+    };
+    let ranges = find_case_insensitive_ranges(text, query);
+    let mut cursor = 0usize;
+    for (s, e) in ranges {
+        if s > cursor {
+            job.append(&text[cursor..s], 0.0, normal_fmt.clone());
+        }
+        job.append(&text[s..e], 0.0, highlight_fmt.clone());
+        cursor = e;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal_fmt);
+    }
+    job
+}
+
+fn cue_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    accent: bool,
+) -> egui::Response {
+    let (fill, border, fg) = if accent {
+        (
+            theme::CLIP_AMBER_DIM,
+            theme::CLIP_AMBER,
+            theme::CLIP_AMBER,
+        )
+    } else {
+        (theme::BG_PANEL, theme::BORDER, theme::TEXT_PRIMARY)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).monospace().small().color(fg))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(4))
+        .min_size(egui::vec2(22.0, 20.0));
+    ui.add(btn).on_hover_text(tooltip)
+}
+
 fn render_subtitles_panel(
     ui: &mut egui::Ui,
     app: &mut TorrNReelApp,
@@ -1174,14 +1340,38 @@ fn render_subtitles_panel(
     file_id: usize,
     subtitle_files: &[crate::model::TorrentFileInfo],
 ) {
+    let lang = app.settings.language;
+    let tr = i18n::tr(lang);
+
     ui.horizontal(|ui| {
-        ui.heading("Subtitles");
+        ui.label(
+            egui::RichText::new(tr.subtitles_title)
+                .heading()
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
         if app.loading_subtitle_source.is_some() && !app.active_subtitles.is_empty() {
             ui.spinner();
-            ui.small("Updating...");
+            ui.label(
+                egui::RichText::new(tr.updating)
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let follow = app.player_ui.follow_subtitles;
+            let follow_resp = if follow {
+                primary_button(ui, true, tr.subtitles_follow)
+            } else {
+                ghost_button(ui, true, tr.subtitles_follow)
+            };
+            if follow_resp.clicked() {
+                app.player_ui.follow_subtitles = !follow;
+                app.player_ui.last_followed_cue_idx = None;
+            }
+        });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     let embedded_tracks = app
         .active_video_state()
@@ -1193,10 +1383,12 @@ fn render_subtitles_panel(
         if app.probing_video_id == Some(file_id) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Checking for embedded subtitle tracks...");
+                ui.label(tr.checking_embedded_subtitles);
             });
         } else {
-            ui.label("No external or embedded subtitles found.");
+            ui.label(
+                egui::RichText::new(tr.no_subtitles_found).color(theme::TEXT_MUTED),
+            );
         }
         return;
     }
@@ -1215,7 +1407,7 @@ fn render_subtitles_panel(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| f.relative_path.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| "Select subtitle source...".to_string()),
+            .unwrap_or_else(|| tr.none.to_string()),
         Some(crate::app::SubtitleSource::Embedded(ord)) => embedded_tracks
             .get(ord)
             .map(|track| {
@@ -1228,7 +1420,7 @@ fn render_subtitles_panel(
                 )
             })
             .unwrap_or_else(|| format!("Embedded #{}", ord + 1)),
-        None => "Select subtitle source...".to_string(),
+        None => tr.none.to_string(),
     };
 
     let mut next_selected: Option<Option<crate::app::SubtitleSource>> = None;
@@ -1236,7 +1428,7 @@ fn render_subtitles_panel(
         .width(ui.available_width())
         .selected_text(selected_label)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(selected_source.is_none(), "None").clicked() {
+            if ui.selectable_label(selected_source.is_none(), tr.none).clicked() {
                 next_selected = Some(None);
             }
             for sub in subtitle_files {
@@ -1267,24 +1459,54 @@ fn render_subtitles_panel(
             }
         });
     if let Some(sel) = next_selected {
+        app.player_ui.last_followed_cue_idx = None;
         app.select_subtitle_source(sel);
     }
 
+    let query_trimmed = app.player_ui.subtitle_query.trim().to_lowercase();
+    let filtered_indices: Vec<usize> = app
+        .active_subtitles
+        .iter()
+        .enumerate()
+        .filter(|(_, cue)| {
+            query_trimmed.is_empty() || cue.text.to_lowercase().contains(&query_trimmed)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(
+        let total_cues = app.active_subtitles.len();
+        let has_query = !app.player_ui.subtitle_query.is_empty();
+        let counter_text = (total_cues > 0)
+            .then(|| format!("{} / {}", filtered_indices.len(), total_cues));
+        let reserved_counter = counter_text.as_ref().map_or(0.0, |t| (t.len() as f32) * 7.5 + 16.0);
+        let reserved_clear = if has_query { 54.0 } else { 0.0 };
+        let input_width = (ui.available_width() - reserved_counter - reserved_clear - 8.0).max(80.0);
+
+        let edit_resp = ui.add(
             egui::TextEdit::singleline(&mut app.player_ui.subtitle_query)
-                .desired_width((ui.available_width() - 56.0).max(100.0))
-                .hint_text("Search subtitles..."),
+                .desired_width(input_width)
+                .hint_text(tr.subtitles_search_hint),
         );
-        if ui
-            .add_enabled(
-                !app.player_ui.subtitle_query.is_empty(),
-                egui::Button::new("Clear"),
-            )
-            .clicked()
-        {
+        if edit_resp.changed() {
+            app.player_ui.last_followed_cue_idx = None;
+        }
+        if has_query && ghost_button(ui, true, tr.clear).clicked() {
             app.player_ui.subtitle_query.clear();
+            app.player_ui.last_followed_cue_idx = None;
+        }
+        if let Some(counter) = counter_text {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tone = if query_trimmed.is_empty() {
+                    BadgeTone::Neutral
+                } else if filtered_indices.is_empty() {
+                    BadgeTone::Red
+                } else {
+                    BadgeTone::Sky
+                };
+                badge(ui, &counter, tone);
+            });
         }
     });
 
@@ -1299,22 +1521,12 @@ fn render_subtitles_panel(
     let is_external_source =
         matches!(selected_source, Some(crate::app::SubtitleSource::External(_)));
     let selected_count = app.player_ui.checked_cue_indices.len();
-    if is_external_source {
+    if is_external_source && !is_fully_downloaded && selected_count > 0 {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let can_batch = selected_count > 0 && duration_ms > 0 && !is_fully_downloaded;
-            if ui
-                .add_enabled(
-                    can_batch,
-                    egui::Button::new(format!("Download Selected ({selected_count})")),
-                )
-                .on_disabled_hover_text(if is_fully_downloaded {
-                    "Full video is already downloaded"
-                } else if duration_ms == 0 {
-                    "Waiting for video duration probe"
-                } else {
-                    "Check one or more subtitle cues first"
-                })
+        ui.horizontal_wrapped(|ui| {
+            let can_batch = duration_ms > 0;
+            if primary_button(ui, can_batch, &i18n::download_selected(lang, selected_count))
+                .on_disabled_hover_text(tr.probing_metadata)
                 .clicked()
             {
                 let mut indices: Vec<usize> = app.player_ui.checked_cue_indices.drain().collect();
@@ -1339,7 +1551,7 @@ fn render_subtitles_panel(
                     );
                 }
             }
-            if selected_count > 0 && ui.small_button("Uncheck All").clicked() {
+            if ghost_button(ui, true, tr.clear).clicked() {
                 app.player_ui.checked_cue_indices.clear();
             }
         });
@@ -1353,7 +1565,7 @@ fn render_subtitles_panel(
     {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Loading subtitle cues...");
+            ui.label(tr.loading_subtitle_cues);
         });
         return;
     }
@@ -1363,23 +1575,26 @@ fn render_subtitles_panel(
     {
         match source {
             crate::app::SubtitleSource::External(_) => {
-                ui.label("Subtitle file contains no cues.");
+                ui.label(
+                    egui::RichText::new(tr.subtitle_file_empty).color(theme::TEXT_MUTED),
+                );
             }
             crate::app::SubtitleSource::Embedded(_) => {
                 if app.active_segments_missing_subtitles {
                     ui.label(
-                        "Downloaded blocks were cached without embedded subtitle streams.",
+                        egui::RichText::new(tr.older_segments_missing_subtitles)
+                            .color(theme::TEXT_MUTED),
                     );
                     ui.add_space(4.0);
-                    if ui
-                        .button("Refresh Subtitles in Downloaded Segments")
-                        .clicked()
-                    {
+                    if ghost_button(ui, true, tr.refresh_subtitles_segments).clicked() {
                         app.refresh_segments_for_embedded_subtitles();
                     }
                 } else {
                     ui.label(
-                        "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
+                        egui::RichText::new(
+                            "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
+                        )
+                        .color(theme::TEXT_MUTED),
                     );
                 }
             }
@@ -1391,25 +1606,20 @@ fn render_subtitles_panel(
         && matches!(selected_source, Some(crate::app::SubtitleSource::Embedded(_)))
     {
         ui.horizontal_wrapped(|ui| {
-            ui.small("Some older segments lack subtitle streams.");
-            if ui.small_button("Refresh").clicked() {
+            ui.label(
+                egui::RichText::new(tr.older_segments_missing_subtitles)
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+            if ghost_button(ui, true, tr.refresh).clicked() {
                 app.refresh_segments_for_embedded_subtitles();
             }
         });
         ui.add_space(4.0);
     }
 
-    let query = app.player_ui.subtitle_query.trim().to_lowercase();
-    let filtered_indices: Vec<usize> = app
-        .active_subtitles
-        .iter()
-        .enumerate()
-        .filter(|(_, cue)| query.is_empty() || cue.text.to_lowercase().contains(&query))
-        .map(|(idx, _)| idx)
-        .collect();
-
     if filtered_indices.is_empty() {
-        ui.label("No matching subtitle cues.");
+        ui.label(egui::RichText::new(tr.no_matching_cues).color(theme::TEXT_MUTED));
         return;
     }
 
@@ -1418,63 +1628,154 @@ fn render_subtitles_panel(
         .map(|v| v.segments.clone())
         .unwrap_or_default();
 
+    let active_cue_idx = app
+        .active_subtitles
+        .iter()
+        .rposition(|cue| app.player_position_ms >= cue.start_ms && app.player_position_ms <= cue.end_ms);
+    if !app.player_ui.follow_subtitles || active_cue_idx.is_none() {
+        app.player_ui.last_followed_cue_idx = None;
+    }
+
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
     let mut jump_cue_ms: Option<u64> = None;
+    let mut pending_cut_action: Option<(CueCutMode, u64, u64)> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("subtitles_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 26.0, filtered_indices.len(), |ui, row_range| {
-            for row in row_range {
-                let cue_idx = filtered_indices[row];
+        .show(ui, |ui| {
+            let query_raw = app.player_ui.subtitle_query.trim().to_string();
+            for &cue_idx in &filtered_indices {
                 let cue = &app.active_subtitles[cue_idx];
                 let covered = is_fully_downloaded
                     || chunk_cache::find_covering_segment(&segments, cue.start_ms).is_some();
+                let is_current_cue = app.player_position_ms >= cue.start_ms
+                    && app.player_position_ms <= cue.end_ms;
                 let mut checked = app.player_ui.checked_cue_indices.contains(&cue_idx);
 
-                ui.horizontal(|ui| {
-                    if is_external_source
-                        && !is_fully_downloaded
-                        && ui.checkbox(&mut checked, "").changed()
-                    {
-                        if checked {
-                            app.player_ui.checked_cue_indices.insert(cue_idx);
-                        } else {
-                            app.player_ui.checked_cue_indices.remove(&cue_idx);
-                        }
-                    }
+                let card_fill = if is_current_cue {
+                    egui::Color32::from_rgba_unmultiplied(0x02, 0x84, 0xC7, 28)
+                } else {
+                    theme::BG_CARD
+                };
+                let card_stroke = if is_current_cue {
+                    egui::Stroke::new(1.5, theme::ACCENT_BRIGHT)
+                } else {
+                    egui::Stroke::new(1.0, theme::BORDER)
+                };
 
-                    let one_line = cue.text.replace('\n', " ");
-                    let prefix = if covered { "▶" } else { "⬇" };
-                    let label_text =
-                        format!("{prefix} [{}] {}", ui::format_ms(cue.start_ms), one_line);
-                    let is_current_cue = app.player_position_ms >= cue.start_ms
-                        && app.player_position_ms <= cue.end_ms;
-                    let rich_label = if is_current_cue {
-                        egui::RichText::new(label_text)
-                            .strong()
-                            .color(egui::Color32::from_rgb(130, 210, 255))
-                    } else {
-                        egui::RichText::new(label_text)
-                    };
-                    let resp = ui
-                        .add(
-                            egui::Button::new(rich_label)
-                                .frame(false)
-                                .wrap_mode(egui::TextWrapMode::Truncate),
-                        )
-                        .on_hover_text(if covered {
-                            format!("{}\nClick to jump to timestamp", cue.text)
-                        } else {
-                            format!("{}\nClick to download & open segment", cue.text)
+                let card_resp = egui::Frame::NONE
+                    .fill(card_fill)
+                    .stroke(card_stroke)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if is_external_source
+                                && !is_fully_downloaded
+                                && ui.checkbox(&mut checked, "").changed()
+                            {
+                                if checked {
+                                    app.player_ui.checked_cue_indices.insert(cue_idx);
+                                } else {
+                                    app.player_ui.checked_cue_indices.remove(&cue_idx);
+                                }
+                            }
+
+                            let (dot_char, dot_color) = if covered {
+                                ("●", theme::ACCENT_BRIGHT)
+                            } else {
+                                ("○", theme::TEXT_MUTED)
+                            };
+                            ui.label(egui::RichText::new(dot_char).small().color(dot_color));
+                            ui.label(
+                                egui::RichText::new(ui::format_ms(cue.start_ms))
+                                    .monospace()
+                                    .small()
+                                    .color(if is_current_cue {
+                                        theme::ACCENT_BRIGHT
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if cue_action_button(
+                                        ui,
+                                        "✂",
+                                        tr.cue_use_as_clip_tooltip,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_cut_action = Some((
+                                            CueCutMode::WholeClip,
+                                            cue.start_ms,
+                                            cue.end_ms,
+                                        ));
+                                    }
+                                    if cue_action_button(ui, "]", tr.cue_set_out_tooltip, false)
+                                        .clicked()
+                                    {
+                                        pending_cut_action =
+                                            Some((CueCutMode::SetOut, cue.start_ms, cue.end_ms));
+                                    }
+                                    if cue_action_button(ui, "[", tr.cue_set_in_tooltip, false)
+                                        .clicked()
+                                    {
+                                        pending_cut_action =
+                                            Some((CueCutMode::SetIn, cue.start_ms, cue.end_ms));
+                                    }
+                                },
+                            );
                         });
-                    if resp.clicked() {
-                        jump_cue_ms = Some(cue.start_ms);
-                    }
-                });
+
+                        ui.add_space(3.0);
+                        let text_color = if is_current_cue || covered {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let job = build_cue_text_job(
+                            &cue.text,
+                            &query_raw,
+                            &body_font,
+                            text_color,
+                            ui.available_width(),
+                        );
+                        let text_resp = ui
+                            .add(egui::Label::new(job).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if covered {
+                                format!("{}\nClick to jump to timestamp", cue.text)
+                            } else {
+                                format!("{}\nClick to download & open segment", cue.text)
+                            });
+                        if text_resp.clicked() {
+                            jump_cue_ms = Some(cue.start_ms);
+                        }
+                    })
+                    .response;
+
+                if app.player_ui.follow_subtitles
+                    && active_cue_idx == Some(cue_idx)
+                    && app.player_ui.last_followed_cue_idx != Some(cue_idx)
+                {
+                    card_resp.scroll_to_me(Some(egui::Align::Center));
+                    app.player_ui.last_followed_cue_idx = Some(cue_idx);
+                }
+
+                ui.add_space(4.0);
             }
         });
 
-    if let Some(target_ms) = jump_cue_ms {
+    if let Some((mode, cue_start_ms, cue_end_ms)) = pending_cut_action {
+        app.apply_cue_cut_action(info_hash, file_id, mode, cue_start_ms, cue_end_ms);
+    } else if let Some(target_ms) = jump_cue_ms {
         app.jump_or_fetch_at(info_hash, file_id, target_ms, true);
     }
 }
@@ -3195,8 +3496,9 @@ fn reveal_file_in_file_manager(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position, clamp_selection_range,
-        compute_ruler_ticks, hit_test_trim_handle, ms_to_timeline_x, ms_to_window_x,
+        MarkerTarget, PlayerUiState, PreviewAction, apply_preview_position, build_cue_text_job,
+        clamp_selection_range, compute_ruler_ticks, cue_marker_bounds,
+        find_case_insensitive_ranges, hit_test_trim_handle, ms_to_timeline_x, ms_to_window_x,
         pan_window_by, parse_timecode_ms, sanitize_clip_filename, timeline_x_to_ms,
         window_x_to_ms, zoom_window_around,
     };
@@ -3616,5 +3918,52 @@ mod tests {
         ui.reset_for_video();
         assert!(!ui.local_scrub_active);
         assert!(ui.should_dispatch_live_seek(1.035, 14_500, 0, false));
+    }
+
+    #[test]
+    fn cue_marker_bounds_applies_padding_and_clamps_to_duration() {
+        assert_eq!(cue_marker_bounds(100, 2_000, 300, 60_000), (0, 2_300));
+        assert_eq!(cue_marker_bounds(59_000, 59_900, 300, 60_000), (58_700, 60_000));
+        assert_eq!(cue_marker_bounds(5_000, 5_000, 0, 60_000), (5_000, 5_001));
+        assert_eq!(cue_marker_bounds(100, 2_000, 300, 0), (0, 2_300));
+    }
+
+    #[test]
+    fn player_ui_state_follow_subtitles_defaults_true_and_resets() {
+        let mut ui = PlayerUiState::default();
+        assert!(ui.follow_subtitles);
+        ui.follow_subtitles = false;
+        ui.last_followed_cue_idx = Some(4);
+        ui.reset_for_video();
+        assert!(ui.follow_subtitles);
+        assert_eq!(ui.last_followed_cue_idx, None);
+    }
+
+    #[test]
+    fn find_case_insensitive_ranges_matches_ascii_and_cyrillic() {
+        let text = "Hello WORLD, Привет мир";
+        assert_eq!(
+            find_case_insensitive_ranges(text, "world"),
+            vec![(6, 11)]
+        );
+        let rus_start = text.find("Привет").unwrap();
+        let rus_end = rus_start + "Привет".len();
+        assert_eq!(
+            find_case_insensitive_ranges(text, "привет"),
+            vec![(rus_start, rus_end)]
+        );
+        assert!(find_case_insensitive_ranges(text, "   ").is_empty());
+
+        let font = eframe::egui::FontId::proportional(13.5);
+        let job = build_cue_text_job(
+            "Line one\nHello world!",
+            "hello",
+            &font,
+            crate::ui::theme::TEXT_PRIMARY,
+            240.0,
+        );
+        assert_eq!(job.text, "Line one\nHello world!");
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[1].format.color, crate::ui::theme::CLIP_AMBER);
     }
 }
