@@ -316,6 +316,7 @@ impl TorrNReelApp {
         let library = store.load_library().unwrap_or_default();
         let cache_bytes_by_hash = compute_library_cache_sizes(&store, &library);
         let settings = store.settings().unwrap_or_default();
+        ui::theme::apply(&egui_ctx, settings.font_source);
         let settings_draft = SettingsDraft::from(&settings);
 
         Self {
@@ -393,9 +394,13 @@ impl TorrNReelApp {
     /// Persists the Settings modal draft to `ProjectStore`.
     pub fn save_settings_from_draft(&mut self) {
         let updated = self.settings_draft.to_app_settings();
+        let font_changed = updated.font_source != self.settings.font_source;
         match self.store.update_settings(&updated) {
             Ok(()) => {
                 self.settings = updated;
+                if font_changed {
+                    ui::theme::apply_fonts(&self.egui_ctx, self.settings.font_source);
+                }
             }
             Err(err) => {
                 self.banner_error = Some(format!("Failed to save settings: {err}"));

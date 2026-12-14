@@ -1,6 +1,8 @@
 pub mod files_view;
+pub mod i18n;
 pub mod library_view;
 pub mod player_view;
+pub mod theme;
 
 use crate::app::TorrNReelApp;
 use crate::model::AppSettings;
