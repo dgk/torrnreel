@@ -220,6 +220,7 @@ pub struct PlayerUiState {
     pub timecode_input: String,
     local_view_seg_bounds: Option<(u64, u64)>,
     local_drag_marker: Option<MarkerTarget>,
+    local_scrub_active: bool,
     local_pan_anchor: Option<(f32, u64, u64)>,
     local_scrollbar_drag: Option<(f32, u64, u64)>,
     focus_timecode_edit: bool,
@@ -247,10 +248,35 @@ impl PlayerUiState {
         self.timecode_input.clear();
         self.local_view_seg_bounds = None;
         self.local_drag_marker = None;
+        self.local_scrub_active = false;
         self.local_pan_anchor = None;
         self.local_scrollbar_drag = None;
         self.focus_timecode_edit = false;
         self.last_live_seek_at = None;
+    }
+
+    /// Evaluates whether a live drag/scrub seek should be dispatched now or throttled,
+    /// forcing final release seeks whenever `current_pos_ms != target_ms`.
+    pub fn should_dispatch_live_seek(
+        &mut self,
+        ui_time: f64,
+        target_ms: u64,
+        current_pos_ms: u64,
+        force: bool,
+    ) -> bool {
+        const LIVE_SEEK_INTERVAL_SECS: f64 = 0.04;
+        if !force
+            && let Some((last_time, last_ms)) = self.last_live_seek_at
+            && (last_ms == target_ms || (ui_time - last_time) < LIVE_SEEK_INTERVAL_SECS)
+        {
+            return false;
+        }
+        if force && current_pos_ms == target_ms {
+            self.last_live_seek_at = Some((ui_time, target_ms));
+            return false;
+        }
+        self.last_live_seek_at = Some((ui_time, target_ms));
+        true
     }
 
     /// Applies a `StepFrameResult::landed_ms` to the marker that requested the frame step.
@@ -1844,19 +1870,12 @@ fn render_time_ruler(
 }
 
 fn seek_global_throttled(app: &mut TorrNReelApp, ui_time: f64, target_ms: u64, force: bool) {
-    const LIVE_SEEK_INTERVAL_SECS: f64 = 0.04;
-    if !force
-        && let Some((last_time, last_ms)) = app.player_ui.last_live_seek_at
-        && (last_ms == target_ms || (ui_time - last_time) < LIVE_SEEK_INTERVAL_SECS)
+    if app
+        .player_ui
+        .should_dispatch_live_seek(ui_time, target_ms, app.player_position_ms, force)
     {
-        return;
+        app.seek_global(target_ms);
     }
-    if force && app.player_position_ms == target_ms {
-        app.player_ui.last_live_seek_at = Some((ui_time, target_ms));
-        return;
-    }
-    app.player_ui.last_live_seek_at = Some((ui_time, target_ms));
-    app.seek_global(target_ms);
 }
 
 fn draw_playhead_with_cap(painter: &egui::Painter, rect: egui::Rect, px: f32) {
@@ -2643,12 +2662,15 @@ fn render_local_timeline(
             {
                 if response.drag_started_by(egui::PointerButton::Middle) || shift_held {
                     app.player_ui.local_pan_anchor = Some((pos.x, view_start, view_end));
+                    app.player_ui.local_scrub_active = false;
                 } else if response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(target) =
                         hit_test_trim_handle(pos.x, visible_in_x, visible_out_x, HANDLE_HIT_RADIUS_PX)
                     {
                         app.player_ui.local_drag_marker = Some(target);
+                        app.player_ui.local_scrub_active = false;
                     } else {
+                        app.player_ui.local_scrub_active = true;
                         let target_ms =
                             window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
                                 .clamp(seg_start, seg_end);
@@ -2682,6 +2704,7 @@ fn render_local_timeline(
                     };
                     seek_global_throttled(app, ui_time, marker_ms, false);
                 } else if response.dragged_by(egui::PointerButton::Primary) {
+                    app.player_ui.local_scrub_active = true;
                     let target_ms =
                         window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
                             .clamp(seg_start, seg_end);
@@ -2696,7 +2719,17 @@ fn render_local_timeline(
                         MarkerTarget::End => app.player_ui.clip_end_ms,
                     };
                     seek_global_throttled(app, ui_time, marker_ms, true);
+                } else if app.player_ui.local_scrub_active
+                    && let Some(pos) = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+                {
+                    let final_ms =
+                        window_x_to_ms(pos.x, rect.min.x, rect.width(), view_start, view_end)
+                            .clamp(seg_start, seg_end);
+                    seek_global_throttled(app, ui_time, final_ms, true);
                 }
+                app.player_ui.local_scrub_active = false;
                 app.player_ui.local_pan_anchor = None;
             } else if response.clicked()
                 && let Some(pos) = response.interact_pointer_pos()
@@ -2828,7 +2861,6 @@ fn render_precision_trim_strip(
     seg_start: u64,
     seg_end: u64,
 ) {
-    let tr = i18n::tr(app.settings.language);
     let clip_secs = app
         .player_ui
         .clip_end_ms
@@ -2867,7 +2899,6 @@ fn render_precision_trim_strip(
             });
         });
     }
-    let _ = tr;
 }
 
 fn render_precision_marker_control(
@@ -3558,5 +3589,32 @@ mod tests {
         assert!(full_ui.local_view_end_ms - full_ui.local_view_start_ms < 3_600_000);
         assert!(full_ui.local_view_start_ms <= 600_000);
         assert!(full_ui.local_view_end_ms >= 620_000);
+    }
+
+    #[test]
+    fn live_seek_throttle_drops_bursts_and_forces_final_scrub_release() {
+        let mut ui = PlayerUiState::default();
+        let mut simulated_pos_ms = 0;
+
+        // Initial scrub start forces seek
+        assert!(ui.should_dispatch_live_seek(1.000, 10_000, simulated_pos_ms, true));
+        simulated_pos_ms = 10_000;
+
+        // Burst within 40 ms is throttled when force == false
+        assert!(!ui.should_dispatch_live_seek(1.015, 14_500, simulated_pos_ms, false));
+        assert_eq!(simulated_pos_ms, 10_000);
+
+        // Final scrub release within 40 ms forces seek when position differs
+        assert!(ui.should_dispatch_live_seek(1.020, 14_500, simulated_pos_ms, true));
+        simulated_pos_ms = 14_500;
+
+        // Redundant forced seek to already-synced position is skipped
+        assert!(!ui.should_dispatch_live_seek(1.030, 14_500, simulated_pos_ms, true));
+
+        // Reset clears scrub and seek throttle state
+        ui.local_scrub_active = true;
+        ui.reset_for_video();
+        assert!(!ui.local_scrub_active);
+        assert!(ui.should_dispatch_live_seek(1.035, 14_500, 0, false));
     }
 }
