@@ -1,6 +1,8 @@
 # torrnreel
 
-A desktop application written in Rust (`eframe` / `egui`) combining BitTorrent (`librqbit`) and media playback (`ffmpeg-the-third`, `rodio`).
+**Watch and listen to media from torrents without waiting for the download to finish.**
+
+Traditional torrent workflows force you to juggle a torrent client, wait for files to complete, and then open them in a separate media player. **torrnreel** combines torrent streaming and built-in media playback into a single desktop app—add a torrent, pick a file, and start watching right away.
 
 ## Building from Source (Windows)
 
