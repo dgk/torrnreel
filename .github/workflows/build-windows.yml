@@ -79,17 +79,14 @@ jobs:
 
   build:
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      VCPKG_ROOT: C:\vcpkg
+      VCPKGRS_DYNAMIC: 0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install cross-compilation dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm nasm cmake pkg-config
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -99,23 +96,35 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: xwin-windows-msvc
+          key: windows-msvc
+          save-always: true
 
-      - name: Install cargo-xwin
-        uses: taiki-e/install-action@cargo-xwin
+      - name: Cache vcpkg FFmpeg
+        id: vcpkg-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-ffmpeg-x64-windows-static-md-v1
+
+      - name: Install FFmpeg via vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          C:\vcpkg\vcpkg.exe install ffmpeg:x64-windows-static-md
 
       - name: Build Windows x86_64 EXE
-        run: cargo xwin build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package artifact
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cp target/x86_64-pc-windows-msvc/release/torrnreel.exe "dist/torrnreel-${VERSION}-windows-x86_64.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\torrnreel.exe" "dist\torrnreel-${{ env.VERSION }}-windows-x86_64.exe"
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: torrnreel-${VERSION}-windows-x86_64
+          name: torrnreel-${{ env.VERSION }}-windows-x86_64
           path: dist/*.exe
 
   release:
