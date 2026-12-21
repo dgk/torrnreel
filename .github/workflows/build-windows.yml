@@ -80,6 +80,7 @@ jobs:
   build:
     needs: version
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       VERSION: ${{ needs.version.outputs.version }}
       VCPKG_ROOT: C:\vcpkg
@@ -110,6 +111,7 @@ jobs:
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
+          Add-Content C:\vcpkg\triplets\x64-windows-static-md.cmake "`nset(VCPKG_BUILD_TYPE release)"
           C:\vcpkg\vcpkg.exe install ffmpeg:x64-windows-static-md
 
       - name: Build Windows x86_64 EXE
