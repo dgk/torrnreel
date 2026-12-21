@@ -157,6 +157,16 @@ impl ProjectStore {
         write_json_atomic(&self.library_path(), &entries)?;
 
         if delete_cache {
+            let state_path = self.torrent_state_path_unlocked(&normalized);
+            if let Ok(bytes) = fs::read(&state_path)
+                && let Ok(state) = serde_json::from_slice::<TorrentState>(&bytes)
+            {
+                for video in &state.videos {
+                    for clip in &video.clips {
+                        self.remove_clipboard_clip(&clip.id);
+                    }
+                }
+            }
             let dir = self.torrent_dir_unlocked(&normalized);
             if dir.exists() {
                 remove_dir_all_with_retry(&dir)?;
@@ -666,5 +676,69 @@ mod tests {
 
         store.remove_clipboard_clip("clip-1");
         assert!(!ready.exists());
+    }
+
+    #[test]
+    fn remove_torrent_with_delete_cache_cleans_clipboard_cache_clips() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+
+        let state = TorrentState {
+            info_hash: "deadbeef".to_string(),
+            videos: vec![VideoFileState {
+                file_id: 0,
+                relative_path: PathBuf::from("movie.mkv"),
+                size_bytes: 2048,
+                probe: None,
+                selected_subtitle_file_id: None,
+                selected_embedded_subtitle_index: None,
+                is_fully_downloaded: false,
+                segments: vec![],
+                clips: vec![
+                    crate::model::ClipRecord {
+                        id: "clip-dead-1".to_string(),
+                        title: "One".to_string(),
+                        start_ms: 0,
+                        end_ms: 1_000,
+                        audio_stream_index: 0,
+                        exported_mp4_path: None,
+                        export_outdated: false,
+                        copied_to_clipboard: true,
+                        updated_at: Utc::now(),
+                    },
+                    crate::model::ClipRecord {
+                        id: "clip-dead-2".to_string(),
+                        title: "Two".to_string(),
+                        start_ms: 2_000,
+                        end_ms: 3_000,
+                        audio_stream_index: 0,
+                        exported_mp4_path: None,
+                        export_outdated: false,
+                        copied_to_clipboard: true,
+                        updated_at: Utc::now(),
+                    },
+                ],
+            }],
+        };
+        store.save_torrent_state(&state).unwrap();
+
+        fs::create_dir_all(store.clipboard_cache_dir()).unwrap();
+        let c1 = store.clipboard_clip_path("clip-dead-1");
+        let c2 = store.clipboard_clip_path("clip-dead-2");
+        let unrelated = store.clipboard_clip_path("clip-other-torrent");
+        fs::write(&c1, b"mp4-1").unwrap();
+        fs::write(&c2, b"mp4-2").unwrap();
+        fs::write(&unrelated, b"mp4-other").unwrap();
+
+        // Removing with delete_cache=false preserves clipboard cache files.
+        store.remove_torrent("deadbeef", false).unwrap();
+        assert!(c1.is_file());
+        assert!(c2.is_file());
+
+        // Removing with delete_cache=true cleans that torrent's clipboard cache files only.
+        store.remove_torrent("deadbeef", true).unwrap();
+        assert!(!c1.exists());
+        assert!(!c2.exists());
+        assert!(unrelated.is_file());
     }
 }

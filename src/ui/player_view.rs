@@ -264,12 +264,19 @@ pub struct PlayerUiState {
     pub context_chunk_task: Option<(String, String)>,
     pub preview_playing: bool,
     pub preview_loop: bool,
+    pub awaiting_preview_seek: bool,
     pub local_view_start_ms: u64,
     pub local_view_end_ms: u64,
     pub editing_timecode: Option<MarkerTarget>,
     pub timecode_input: String,
     pub pending_delete_clip_id: Option<String>,
     last_followed_cue_idx: Option<usize>,
+    subtitle_row_heights: Vec<f32>,
+    subtitle_cache_seq: u64,
+    subtitle_cache_len: usize,
+    subtitle_cache_width: f32,
+    last_subtitle_scroll_y: Option<f32>,
+    subtitle_scrollbar_dragging: bool,
     local_view_seg_bounds: Option<(u64, u64)>,
     local_drag_marker: Option<MarkerTarget>,
     local_scrub_active: bool,
@@ -295,12 +302,19 @@ impl Default for PlayerUiState {
             context_chunk_task: None,
             preview_playing: false,
             preview_loop: false,
+            awaiting_preview_seek: false,
             local_view_start_ms: 0,
             local_view_end_ms: 0,
             editing_timecode: None,
             timecode_input: String::new(),
             pending_delete_clip_id: None,
             last_followed_cue_idx: None,
+            subtitle_row_heights: Vec::new(),
+            subtitle_cache_seq: 0,
+            subtitle_cache_len: 0,
+            subtitle_cache_width: 0.0,
+            last_subtitle_scroll_y: None,
+            subtitle_scrollbar_dragging: false,
             local_view_seg_bounds: None,
             local_drag_marker: None,
             local_scrub_active: false,
@@ -328,12 +342,19 @@ impl PlayerUiState {
         self.context_chunk_task = None;
         self.preview_playing = false;
         self.preview_loop = false;
+        self.awaiting_preview_seek = false;
         self.local_view_start_ms = 0;
         self.local_view_end_ms = 0;
         self.editing_timecode = None;
         self.timecode_input.clear();
         self.pending_delete_clip_id = None;
         self.last_followed_cue_idx = None;
+        self.subtitle_row_heights.clear();
+        self.subtitle_cache_seq = 0;
+        self.subtitle_cache_len = 0;
+        self.subtitle_cache_width = 0.0;
+        self.last_subtitle_scroll_y = None;
+        self.subtitle_scrollbar_dragging = false;
         self.local_view_seg_bounds = None;
         self.local_drag_marker = None;
         self.local_scrub_active = false;
@@ -426,9 +447,11 @@ impl PlayerUiState {
         }
         let pos = pos_ms.clamp(seg_start, seg_end.saturating_sub(1));
         self.clip_start_ms = pos;
-        if self.clip_end_ms <= pos {
-            self.clip_end_ms = pos.saturating_add(1_000).min(seg_end);
-        }
+        self.clip_end_ms = if self.clip_end_ms <= pos {
+            pos.saturating_add(1_000).min(seg_end)
+        } else {
+            self.clip_end_ms.min(seg_end)
+        };
     }
 
     /// Sets the clip Out marker at `pos_ms` clamped within `[seg_start, seg_end]` and keeps `In < Out`.
@@ -439,9 +462,11 @@ impl PlayerUiState {
         let min_out = seg_start.saturating_add(1).min(seg_end);
         let pos = pos_ms.clamp(min_out, seg_end);
         self.clip_end_ms = pos;
-        if self.clip_start_ms >= pos {
-            self.clip_start_ms = pos.saturating_sub(1_000).max(seg_start);
-        }
+        self.clip_start_ms = if self.clip_start_ms >= pos {
+            pos.saturating_sub(1_000).max(seg_start)
+        } else {
+            self.clip_start_ms.max(seg_start)
+        };
     }
 
     /// Updates a dragged `In` or `Out` handle without crossing the opposite marker,
@@ -1101,7 +1126,44 @@ fn render_top_bar(
                         }
                         ui.style_mut().wrap_mode = prev_wrap;
 
-                        let reserve_probe_w = if is_probing || !has_probe { 150.0 } else { 0.0 };
+                        let reserve_probe_w = if is_probing {
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    tr.probing_metadata.to_string(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    theme::TEXT_MUTED,
+                                )
+                                .size()
+                                .x;
+                            text_w
+                                + ui.spacing().interact_size.y
+                                + ui.spacing().item_spacing.x * 3.0
+                        } else if !has_probe {
+                            let badge_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    tr.not_probed.to_string(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    theme::WARNING,
+                                )
+                                .size()
+                                .x
+                                + 18.0;
+                            let retry_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    tr.retry.to_string(),
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    theme::TEXT_PRIMARY,
+                                )
+                                .size()
+                                .x
+                                + ui.spacing().button_padding.x * 2.0;
+                            badge_w + retry_w + ui.spacing().item_spacing.x * 3.0
+                        } else {
+                            0.0
+                        };
                         let max_name_w = (ui.available_width() - reserve_probe_w).max(60.0);
                         ui.scope(|ui| {
                             ui.set_max_width(max_name_w);
@@ -1272,12 +1334,43 @@ pub fn cue_marker_bounds(
     (start, end)
 }
 
-fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+fn lowercase_query_chars(query: &str) -> Vec<char> {
+    query
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn contains_case_insensitive_lower(text: &str, query_lower: &[char]) -> bool {
+    if query_lower.is_empty() {
+        return true;
     }
-    let query_lower: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
+    for (start_byte, _) in text.char_indices() {
+        let rest = &text[start_byte..];
+        let mut q_idx = 0usize;
+        for ch in rest.chars() {
+            let mut matched_all = true;
+            for lc in ch.to_lowercase() {
+                if q_idx < query_lower.len() && lc == query_lower[q_idx] {
+                    q_idx += 1;
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            }
+            if !matched_all {
+                break;
+            }
+            if q_idx == query_lower.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_case_insensitive_ranges_lower(text: &str, query_lower: &[char]) -> Vec<(usize, usize)> {
     if query_lower.is_empty() {
         return Vec::new();
     }
@@ -1321,9 +1414,15 @@ fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<(usize, usize)> 
     ranges
 }
 
+#[cfg(test)]
+fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let query_lower = lowercase_query_chars(query);
+    find_case_insensitive_ranges_lower(text, &query_lower)
+}
+
 fn build_cue_text_job(
     text: &str,
-    query: &str,
+    query_lower: &[char],
     font_id: &egui::FontId,
     base_color: egui::Color32,
     wrap_width: f32,
@@ -1347,7 +1446,7 @@ fn build_cue_text_job(
         underline: egui::Stroke::new(1.0, theme::CLIP_AMBER),
         ..Default::default()
     };
-    let ranges = find_case_insensitive_ranges(text, query);
+    let ranges = find_case_insensitive_ranges_lower(text, query_lower);
     let mut cursor = 0usize;
     for (s, e) in ranges {
         if s > cursor {
@@ -1360,6 +1459,112 @@ fn build_cue_text_job(
         job.append(&text[cursor..], 0.0, normal_fmt);
     }
     job
+}
+
+fn estimate_cue_card_height(text: &str, wrap_width: f32) -> f32 {
+    let chars_per_line = (wrap_width.max(80.0) / 7.2).max(12.0);
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        let char_count = line.chars().count().max(1);
+        lines += ((char_count as f32) / chars_per_line).ceil() as usize;
+    }
+    43.0 + (lines.max(1) as f32) * 18.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VirtualCueWindow {
+    top_spacer: f32,
+    bottom_spacer: f32,
+    first_vis_pos: usize,
+    last_vis_pos: usize,
+    active_target_y: Option<(f32, f32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_virtualized_cue_window(
+    cues: &[crate::subtitle_index::SubtitleCue],
+    filtered_indices: &[usize],
+    cached_heights: &[f32],
+    wrap_width: f32,
+    viewport_min_y: f32,
+    viewport_max_y: f32,
+    overscan_px: f32,
+    active_cue_idx: Option<usize>,
+) -> VirtualCueWindow {
+    let min_vis_y = (viewport_min_y - overscan_px).max(0.0);
+    let max_vis_y = viewport_max_y + overscan_px;
+
+    let mut y = 0.0_f32;
+    let mut top_spacer = 0.0_f32;
+    let mut first_vis_pos = filtered_indices.len();
+    let mut last_vis_pos = filtered_indices.len();
+    let mut vis_bottom_y = 0.0_f32;
+    let mut active_target_y = None;
+
+    for (pos, &cue_idx) in filtered_indices.iter().enumerate() {
+        let h = cached_heights
+            .get(cue_idx)
+            .copied()
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| estimate_cue_card_height(&cues[cue_idx].text, wrap_width));
+        let row_top = y;
+        let row_bottom = y + h;
+        if active_cue_idx == Some(cue_idx) {
+            active_target_y = Some((row_top, row_bottom));
+        }
+        if first_vis_pos == filtered_indices.len() && row_bottom >= min_vis_y {
+            first_vis_pos = pos;
+            top_spacer = row_top;
+        }
+        if pos >= first_vis_pos && row_top <= max_vis_y {
+            last_vis_pos = pos + 1;
+            vis_bottom_y = row_bottom;
+        }
+        y = row_bottom;
+    }
+
+    if first_vis_pos == filtered_indices.len() {
+        top_spacer = y;
+        vis_bottom_y = y;
+    }
+    let bottom_spacer = (y - vis_bottom_y).max(0.0);
+
+    VirtualCueWindow {
+        top_spacer,
+        bottom_spacer,
+        first_vis_pos,
+        last_vis_pos,
+        active_target_y,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_manual_subtitle_scroll(
+    scrollbar_dragging: &mut bool,
+    scroll_outer_rect: egui::Rect,
+    inner_rect: egui::Rect,
+    pointer_pos: Option<egui::Pos2>,
+    primary_down: bool,
+    primary_pressed: bool,
+    scroll_delta_y: f32,
+    prev_offset_y: Option<f32>,
+    curr_offset_y: f32,
+) -> bool {
+    if primary_pressed
+        && pointer_pos.is_some_and(|p| scroll_outer_rect.contains(p) && p.x >= inner_rect.max.x - 2.0)
+    {
+        *scrollbar_dragging = true;
+    } else if !primary_down {
+        *scrollbar_dragging = false;
+    }
+
+    let wheel_scrolled =
+        pointer_pos.is_some_and(|p| scroll_outer_rect.contains(p)) && scroll_delta_y.abs() > 0.1;
+    let bar_dragged = *scrollbar_dragging
+        && primary_down
+        && prev_offset_y.is_some_and(|prev| (curr_offset_y - prev).abs() > 0.1);
+
+    wheel_scrolled || bar_dragged
 }
 
 fn cue_action_button(
@@ -1464,14 +1669,14 @@ fn render_subtitles_panel(
             .get(ord)
             .map(|track| {
                 format_stream_track_label(
-                    "Embedded",
+                    tr.embedded_track_prefix,
                     ord,
                     track.language.as_deref(),
                     track.title.as_deref(),
                     &track.codec,
                 )
             })
-            .unwrap_or_else(|| format!("Embedded #{}", ord + 1)),
+            .unwrap_or_else(|| i18n::embedded_track_numbered(lang, ord + 1)),
         None => tr.none.to_string(),
     };
 
@@ -1495,7 +1700,7 @@ fn render_subtitles_panel(
             }
             for (ord, track) in embedded_tracks.iter().enumerate() {
                 let label = format_stream_track_label(
-                    "Embedded",
+                    tr.embedded_track_prefix,
                     ord,
                     track.language.as_deref(),
                     track.title.as_deref(),
@@ -1515,14 +1720,12 @@ fn render_subtitles_panel(
         app.select_subtitle_source(sel);
     }
 
-    let query_trimmed = app.player_ui.subtitle_query.trim().to_lowercase();
+    let query_lower = lowercase_query_chars(&app.player_ui.subtitle_query);
     let filtered_indices: Vec<usize> = app
         .active_subtitles
         .iter()
         .enumerate()
-        .filter(|(_, cue)| {
-            query_trimmed.is_empty() || cue.text.to_lowercase().contains(&query_trimmed)
-        })
+        .filter(|(_, cue)| contains_case_insensitive_lower(&cue.text, &query_lower))
         .map(|(idx, _)| idx)
         .collect();
 
@@ -1532,9 +1735,33 @@ fn render_subtitles_panel(
         let has_query = !app.player_ui.subtitle_query.is_empty();
         let counter_text = (total_cues > 0)
             .then(|| format!("{} / {}", filtered_indices.len(), total_cues));
-        let reserved_counter = counter_text.as_ref().map_or(0.0, |t| (t.len() as f32) * 7.5 + 16.0);
-        let reserved_clear = if has_query { 54.0 } else { 0.0 };
-        let input_width = (ui.available_width() - reserved_counter - reserved_clear - 8.0).max(80.0);
+        let reserved_counter = counter_text.as_ref().map_or(0.0, |t| {
+            ui.painter()
+                .layout_no_wrap(
+                    t.clone(),
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    theme::TEXT_MUTED,
+                )
+                .size()
+                .x
+                + 18.0
+                + ui.spacing().item_spacing.x
+        });
+        let reserved_clear = if has_query {
+            ui.painter()
+                .layout_no_wrap(
+                    tr.clear.to_string(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    theme::TEXT_PRIMARY,
+                )
+                .size()
+                .x
+                + ui.spacing().button_padding.x * 2.0
+                + ui.spacing().item_spacing.x
+        } else {
+            0.0
+        };
+        let input_width = (ui.available_width() - reserved_counter - reserved_clear - 4.0).max(60.0);
 
         let edit_resp = ui.add(
             egui::TextEdit::singleline(&mut app.player_ui.subtitle_query)
@@ -1550,7 +1777,7 @@ fn render_subtitles_panel(
         }
         if let Some(counter) = counter_text {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tone = if query_trimmed.is_empty() {
+                let tone = if query_lower.is_empty() {
                     BadgeTone::Neutral
                 } else if filtered_indices.is_empty() {
                     BadgeTone::Red
@@ -1643,10 +1870,7 @@ fn render_subtitles_panel(
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new(
-                            "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
-                        )
-                        .color(theme::TEXT_MUTED),
+                        egui::RichText::new(tr.no_embedded_subtitles_yet).color(theme::TEXT_MUTED),
                     );
                 }
             }
@@ -1691,13 +1915,64 @@ fn render_subtitles_panel(
     let body_font = egui::TextStyle::Body.resolve(ui.style());
     let mut jump_cue_ms: Option<u64> = None;
     let mut pending_cut_action: Option<(CueCutMode, u64, u64)> = None;
+    let scroll_outer_rect = ui.available_rect_before_wrap();
 
-    egui::ScrollArea::vertical()
+    let scroll_out = egui::ScrollArea::vertical()
         .id_salt("subtitles_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let query_raw = app.player_ui.subtitle_query.trim().to_string();
-            for &cue_idx in &filtered_indices {
+        .show_viewport(ui, |ui, viewport| {
+            let avail_w = ui.available_width();
+            if app.player_ui.subtitle_cache_seq != app.subtitle_load_seq
+                || app.player_ui.subtitle_cache_len != app.active_subtitles.len()
+                || (app.player_ui.subtitle_cache_width - avail_w).abs() > 2.0
+            {
+                app.player_ui.subtitle_row_heights.clear();
+                app.player_ui
+                    .subtitle_row_heights
+                    .resize(app.active_subtitles.len(), 0.0);
+                app.player_ui.subtitle_cache_seq = app.subtitle_load_seq;
+                app.player_ui.subtitle_cache_len = app.active_subtitles.len();
+                app.player_ui.subtitle_cache_width = avail_w;
+            }
+
+            let wrap_width = (avail_w - 16.0).max(40.0);
+            let win = compute_virtualized_cue_window(
+                &app.active_subtitles,
+                &filtered_indices,
+                &app.player_ui.subtitle_row_heights,
+                wrap_width,
+                viewport.min.y,
+                viewport.max.y,
+                60.0,
+                active_cue_idx,
+            );
+
+            let content_origin = ui.cursor().min;
+            if app.player_ui.follow_subtitles
+                && let Some(target_cue) = active_cue_idx
+                && app.player_ui.last_followed_cue_idx != Some(target_cue)
+                && !filtered_indices[win.first_vis_pos..win.last_vis_pos].contains(&target_cue)
+                && let Some((target_top, target_bottom)) = win.active_target_y
+            {
+                let target_rect = egui::Rect::from_min_max(
+                    egui::pos2(content_origin.x, content_origin.y + target_top),
+                    egui::pos2(
+                        content_origin.x + avail_w.max(40.0),
+                        content_origin.y + target_bottom,
+                    ),
+                );
+                ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+            }
+
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            if win.top_spacer > 0.0 {
+                ui.allocate_space(egui::vec2(avail_w.max(1.0), win.top_spacer));
+            }
+
+            for &cue_idx in &filtered_indices[win.first_vis_pos..win.last_vis_pos] {
+                ui.spacing_mut().item_spacing.y = prev_spacing_y;
                 let cue = &app.active_subtitles[cue_idx];
                 let covered = is_fully_downloaded
                     || chunk_cache::find_covering_segment(&segments, cue.start_ms).is_some();
@@ -1794,7 +2069,7 @@ fn render_subtitles_panel(
                         };
                         let job = build_cue_text_job(
                             &cue.text,
-                            &query_raw,
+                            &query_lower,
                             &body_font,
                             text_color,
                             ui.available_width(),
@@ -1803,9 +2078,9 @@ fn render_subtitles_panel(
                             .add(egui::Label::new(job).sense(egui::Sense::click()))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(if covered {
-                                format!("{}\nClick to jump to timestamp", cue.text)
+                                format!("{}\n{}", cue.text, tr.cue_jump_tooltip)
                             } else {
-                                format!("{}\nClick to download & open segment", cue.text)
+                                format!("{}\n{}", cue.text, tr.cue_download_open_tooltip)
                             });
                         if text_resp.clicked() {
                             jump_cue_ms = Some(cue.start_ms);
@@ -1821,9 +2096,44 @@ fn render_subtitles_panel(
                     app.player_ui.last_followed_cue_idx = Some(cue_idx);
                 }
 
-                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.allocate_space(egui::vec2(avail_w.max(1.0), 4.0));
+                if let Some(slot) = app.player_ui.subtitle_row_heights.get_mut(cue_idx) {
+                    *slot = card_resp.rect.height() + 4.0;
+                }
             }
+
+            if win.bottom_spacer > 0.0 {
+                ui.allocate_space(egui::vec2(avail_w.max(1.0), win.bottom_spacer));
+            }
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
         });
+
+    let curr_offset_y = scroll_out.state.clamped_offset().y;
+    let (pointer_pos, primary_down, primary_pressed, scroll_delta_y) = ui.input(|i| {
+        (
+            i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.smooth_scroll_delta.y,
+        )
+    });
+    let manual_scroll = detect_manual_subtitle_scroll(
+        &mut app.player_ui.subtitle_scrollbar_dragging,
+        scroll_outer_rect,
+        scroll_out.inner_rect,
+        pointer_pos,
+        primary_down,
+        primary_pressed,
+        scroll_delta_y,
+        app.player_ui.last_subtitle_scroll_y,
+        curr_offset_y,
+    );
+    app.player_ui.last_subtitle_scroll_y = Some(curr_offset_y);
+    if manual_scroll && app.player_ui.follow_subtitles {
+        app.player_ui.follow_subtitles = false;
+        app.player_ui.last_followed_cue_idx = None;
+    }
 
     if let Some((mode, cue_start_ms, cue_end_ms)) = pending_cut_action {
         app.apply_cue_cut_action(info_hash, file_id, mode, cue_start_ms, cue_end_ms);
@@ -2105,14 +2415,21 @@ fn render_transport_controls(
                     ui.separator();
                     ui.label(format!("{}:", tr.audio_label));
                     let current_idx = app.player_audio_track.min(p.audio_tracks.len() - 1);
-                    let current_label =
-                        format_audio_track_label(current_idx, &p.audio_tracks[current_idx]);
+                    let current_label = format_audio_track_label(
+                        app.settings.language,
+                        current_idx,
+                        &p.audio_tracks[current_idx],
+                    );
                     let mut next_track: Option<usize> = None;
                     egui::ComboBox::from_id_salt("player_audio_track_combo")
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
                             for (ordinal, track) in p.audio_tracks.iter().enumerate() {
-                                let label = format_audio_track_label(ordinal, track);
+                                let label = format_audio_track_label(
+                                    app.settings.language,
+                                    ordinal,
+                                    track,
+                                );
                                 if ui
                                     .selectable_label(ordinal == current_idx, label)
                                     .clicked()
@@ -2129,9 +2446,13 @@ fn render_transport_controls(
         });
 }
 
-fn format_audio_track_label(ordinal: usize, track: &crate::model::AudioTrack) -> String {
+fn format_audio_track_label(
+    lang: crate::model::Language,
+    ordinal: usize,
+    track: &crate::model::AudioTrack,
+) -> String {
     format_stream_track_label(
-        "Track",
+        i18n::tr(lang).track_prefix,
         ordinal,
         track.language.as_deref(),
         track.title.as_deref(),
@@ -2329,7 +2650,7 @@ fn render_global_timeline(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Duration unavailable — probe video metadata first",
+            tr.duration_unavailable,
             egui::FontId::proportional(12.0),
             theme::TEXT_MUTED,
         );
@@ -2535,34 +2856,40 @@ fn render_global_timeline(
         if let Some(chunk) = hovered_cancel {
             response
                 .clone()
-                .on_hover_text(format!("Click × to stop download ({})", chunk.label));
+                .on_hover_text(i18n::click_x_stop_download(
+                    app.settings.language,
+                    &chunk.label,
+                ));
         } else if let Some(clip) = hovered_clip {
-            response.clone().on_hover_text(format!(
-                "Clip: {} ({} – {}) — click to open",
-                clip.title,
-                ui::format_ms(clip.start_ms),
-                ui::format_ms(clip.end_ms)
+            response.clone().on_hover_text(i18n::timeline_clip_tooltip(
+                app.settings.language,
+                &clip.title,
+                &ui::format_ms(clip.start_ms),
+                &ui::format_ms(clip.end_ms),
             ));
         } else if let Some(chunk) = hovered_chunk {
             let pct_txt = chunk
                 .progress
                 .map(|p| format!(" ({:.0}%)", p.clamp(0.0, 1.0) * 100.0))
                 .unwrap_or_default();
-            response.clone().on_hover_text(format!(
-                "Downloading {}{} — click × or right-click to stop",
-                chunk.label, pct_txt
-            ));
+            response
+                .clone()
+                .on_hover_text(i18n::downloading_chunk_tooltip(
+                    app.settings.language,
+                    &chunk.label,
+                    &pct_txt,
+                ));
         } else if let (Some(a_ms), Some(b_ms)) = (
             app.player_ui.timeline_drag_anchor_ms,
             app.player_ui.timeline_drag_current_ms,
         ) {
             let (sel_s, sel_e) =
                 clamp_selection_range(a_ms, b_ms, duration_ms, MIN_TIMELINE_SELECTION_MS);
-            response.clone().on_hover_text(format!(
-                "Select range: {} – {} ({:.1} s)",
-                ui::format_ms(sel_s),
-                ui::format_ms(sel_e),
-                (sel_e - sel_s) as f64 / 1000.0
+            response.clone().on_hover_text(i18n::select_range_tooltip(
+                app.settings.language,
+                &ui::format_ms(sel_s),
+                &ui::format_ms(sel_e),
+                (sel_e - sel_s) as f64 / 1000.0,
             ));
         } else {
             response.clone().on_hover_text(ui::format_ms(hover_ms));
@@ -2582,7 +2909,7 @@ fn render_global_timeline(
         let mut cancel_from_menu = false;
         let menu_resp = egui::Popup::context_menu(&response).show(|ui| {
             if ui
-                .button(format!("Stop download ({ctx_label})"))
+                .button(i18n::stop_download_label(app.settings.language, &ctx_label))
                 .clicked()
             {
                 cancel_from_menu = true;
@@ -2747,7 +3074,7 @@ fn render_local_timeline(
                 ui.separator();
 
                 if ghost_button(ui, can_zoom_out, "−")
-                    .on_hover_text("Zoom out")
+                    .on_hover_text(tr.zoom_out_tooltip)
                     .clicked()
                 {
                     let (ns, ne) = zoom_window_around(
@@ -2763,7 +3090,7 @@ fn render_local_timeline(
                     app.player_ui.local_view_end_ms = ne;
                 }
                 if ghost_button(ui, can_zoom_in, "+")
-                    .on_hover_text("Zoom in")
+                    .on_hover_text(tr.zoom_in_tooltip)
                     .clicked()
                 {
                     let (ns, ne) = zoom_window_around(
@@ -2819,23 +3146,26 @@ fn render_local_timeline(
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost_button(ui, next_right.is_some(), &format!("+{expand_secs}s →"))
-                            .on_hover_text("Expand active segment forward")
+                        let lang = app.settings.language;
+                        let fwd_label = i18n::expand_forward_button(lang, expand_secs);
+                        if ghost_button(ui, next_right.is_some(), &fwd_label)
+                            .on_hover_text(tr.expand_forward_tooltip)
                             .clicked()
                             && let Some((start_ms, end_ms)) = next_right
                         {
-                            let label = format!("Expand +{expand_secs}s");
+                            let label = i18n::expand_task_label(lang, expand_secs as i64);
                             app.spawn_chunk_download_for_active_video(
                                 start_ms, end_ms, true, None, label,
                             );
                         }
 
-                        if ghost_button(ui, next_left.is_some(), &format!("← -{expand_secs}s"))
-                            .on_hover_text("Expand active segment backward")
+                        let bwd_label = i18n::expand_backward_button(lang, expand_secs);
+                        if ghost_button(ui, next_left.is_some(), &bwd_label)
+                            .on_hover_text(tr.expand_backward_tooltip)
                             .clicked()
                             && let Some((start_ms, end_ms)) = next_left
                         {
-                            let label = format!("Expand -{expand_secs}s");
+                            let label = i18n::expand_task_label(lang, -(expand_secs as i64));
                             app.spawn_chunk_download_for_active_video(
                                 start_ms, end_ms, true, None, label,
                             );
@@ -3115,9 +3445,12 @@ fn render_local_timeline(
             if !is_fully_downloaded && (at_left_edge || at_right_edge) {
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new("Expand segment with -30s / +30s to widen bounds")
-                        .small()
-                        .color(theme::WARNING),
+                    egui::RichText::new(i18n::expand_segment_bounds_hint(
+                        app.settings.language,
+                        expand_secs,
+                    ))
+                    .small()
+                    .color(theme::WARNING),
                 );
             }
         });
@@ -3310,7 +3643,7 @@ fn render_precision_marker_control(
             .corner_radius(egui::CornerRadius::same(4));
         if ui
             .add(tc_btn)
-            .on_hover_text("Click to edit timecode (HH:MM:SS.mmm)")
+            .on_hover_text(tr.click_to_edit_timecode)
             .clicked()
         {
             app.player_ui.editing_timecode = Some(target);
@@ -3320,13 +3653,13 @@ fn render_precision_marker_control(
     }
 
     if ghost_button(ui, true, "◀")
-        .on_hover_text("-1 frame")
+        .on_hover_text(tr.step_back_frame_tooltip)
         .clicked()
     {
         app.step_marker_frame(target, current_val, -1);
     }
     if ghost_button(ui, true, "▶")
-        .on_hover_text("+1 frame")
+        .on_hover_text(tr.step_forward_frame_tooltip)
         .clicked()
     {
         app.step_marker_frame(target, current_val, 1);
@@ -3339,7 +3672,11 @@ fn active_audio_track_summary(app: &TorrNReelApp) -> Option<String> {
         return None;
     }
     let idx = app.player_audio_track.min(probe.audio_tracks.len() - 1);
-    Some(format_audio_track_label(idx, &probe.audio_tracks[idx]))
+    Some(format_audio_track_label(
+        app.settings.language,
+        idx,
+        &probe.audio_tracks[idx],
+    ))
 }
 
 fn render_clip_job_progress(ui: &mut egui::Ui, lang: crate::model::Language, job: ExportJobState) {
@@ -3401,15 +3738,18 @@ fn render_clips_panel(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr.clip_title_label).color(theme::TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let prev_wrap = ui.style().wrap_mode;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if app.player_ui.editing_clip_id.is_some()
                     && ghost_button(ui, true, tr.new_clip).clicked()
                 {
                     app.player_ui.editing_clip_id = None;
                     app.player_ui.clip_title.clear();
                 }
+                ui.style_mut().wrap_mode = prev_wrap;
                 ui.add(
                     egui::TextEdit::singleline(&mut app.player_ui.clip_title)
-                        .desired_width(ui.available_width().max(80.0))
+                        .desired_width(ui.available_width().max(40.0))
                         .hint_text(tr.clip_title_hint),
                 );
             });
@@ -3437,7 +3777,7 @@ fn render_clips_panel(
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ghost_button(ui, has_valid_range, tr.save_markers).clicked() {
+            if ghost_button(ui, has_valid_range && !active_busy, tr.save_markers).clicked() {
                 app.save_active_clip();
             }
             if primary_button(ui, has_valid_range && !active_busy, tr.export_mp4).clicked() {
@@ -3451,7 +3791,7 @@ fn render_clips_panel(
                 if let Err(err) =
                     std::fs::create_dir_all(&dir).and_then(|_| open_folder_in_file_manager(&dir))
                 {
-                    app.banner_error = Some(format!("Failed to open export folder: {err}"));
+                    app.banner_error = Some(i18n::open_folder_failed(lang, &err.to_string()));
                 }
             }
         });
@@ -3499,7 +3839,7 @@ fn render_clips_panel(
     let mut action_jump: Option<ClipRecord> = None;
     let mut action_preview: Option<ClipRecord> = None;
     let mut action_copy: Option<String> = None;
-    let mut action_export: Option<ClipRecord> = None;
+    let mut action_export: Option<String> = None;
     let mut action_reveal: Option<PathBuf> = None;
     let mut action_delete: Option<String> = None;
 
@@ -3597,7 +3937,7 @@ fn render_clips_panel(
                                 tr.export_mp4
                             };
                             if ghost_button(ui, true, label).clicked() {
-                                action_export = Some(clip.clone());
+                                action_export = Some(clip.id.clone());
                             }
                         }
 
@@ -3620,14 +3960,13 @@ fn render_clips_panel(
     if let Some(clip_id) = action_copy {
         app.copy_saved_clip_to_clipboard(&clip_id);
     }
-    if let Some(clip) = action_export {
-        app.open_saved_clip(info_hash, file_id, &clip);
-        app.export_active_clip();
+    if let Some(clip_id) = action_export {
+        app.export_saved_clip(&clip_id);
     }
     if let Some(path) = action_reveal
         && let Err(err) = reveal_file_in_file_manager(&path)
     {
-        app.banner_error = Some(format!("Failed to reveal file: {err}"));
+        app.banner_error = Some(i18n::reveal_file_failed(lang, &err.to_string()));
     }
     if let Some(clip_id) = action_delete {
         app.player_ui.pending_delete_clip_id = Some(clip_id);
@@ -3878,6 +4217,17 @@ mod tests {
         // Setting Out before current In pulls In back inside segment
         ui.set_out_at(8_000, 5_000, 30_000);
         assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (7_000, 8_000));
+
+        // Out-of-bounds opposite marker is clamped into [seg_start, seg_end]
+        ui.clip_start_ms = 10_000;
+        ui.clip_end_ms = 90_000;
+        ui.set_in_at(12_000, 5_000, 30_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (12_000, 30_000));
+
+        ui.clip_start_ms = 1_000;
+        ui.clip_end_ms = 20_000;
+        ui.set_out_at(18_000, 5_000, 30_000);
+        assert_eq!((ui.clip_start_ms, ui.clip_end_ms), (5_000, 18_000));
     }
 
     fn eval_hotkey_with_key(
@@ -4169,9 +4519,10 @@ mod tests {
         assert!(find_case_insensitive_ranges(text, "   ").is_empty());
 
         let font = eframe::egui::FontId::proportional(13.5);
+        let query_lower = super::lowercase_query_chars("hello");
         let job = build_cue_text_job(
             "Line one\nHello world!",
-            "hello",
+            &query_lower,
             &font,
             crate::ui::theme::TEXT_PRIMARY,
             240.0,
@@ -4179,6 +4530,104 @@ mod tests {
         assert_eq!(job.text, "Line one\nHello world!");
         assert_eq!(job.sections.len(), 3);
         assert_eq!(job.sections[1].format.color, crate::ui::theme::CLIP_AMBER);
+        assert!(super::contains_case_insensitive_lower(
+            "Привет мир",
+            &super::lowercase_query_chars("МИР")
+        ));
+        assert!(!super::contains_case_insensitive_lower(
+            "Привет мир",
+            &super::lowercase_query_chars("пока")
+        ));
+    }
+
+    #[test]
+    fn subtitle_virtualization_renders_only_visible_window_and_detects_manual_scroll() {
+        use crate::subtitle_index::SubtitleCue;
+
+        let cues: Vec<SubtitleCue> = (0..2500)
+            .map(|i| SubtitleCue {
+                start_ms: (i as u64) * 2_000,
+                end_ms: (i as u64) * 2_000 + 1_500,
+                text: format!("Subtitle line #{i} with enough text"),
+            })
+            .collect();
+        let filtered: Vec<usize> = (0..cues.len()).collect();
+        let cached = vec![0.0_f32; cues.len()];
+
+        let win = super::compute_virtualized_cue_window(
+            &cues,
+            &filtered,
+            &cached,
+            260.0,
+            5_000.0,
+            5_400.0,
+            60.0,
+            Some(2_000),
+        );
+        let visible_count = win.last_vis_pos.saturating_sub(win.first_vis_pos);
+        assert!(visible_count > 0 && visible_count < 30, "got {visible_count}");
+        assert!(win.top_spacer > 4_000.0);
+        assert!(win.bottom_spacer > 10_000.0);
+        assert!(win.active_target_y.is_some());
+
+        let outer = super::egui::Rect::from_min_max(
+            super::egui::pos2(0.0, 0.0),
+            super::egui::pos2(300.0, 500.0),
+        );
+        let inner = super::egui::Rect::from_min_max(
+            super::egui::pos2(0.0, 0.0),
+            super::egui::pos2(288.0, 500.0),
+        );
+        let mut bar_dragging = false;
+
+        // Wheel scroll while hovered pauses Follow
+        assert!(super::detect_manual_subtitle_scroll(
+            &mut bar_dragging,
+            outer,
+            inner,
+            Some(super::egui::pos2(100.0, 200.0)),
+            false,
+            false,
+            -24.0,
+            Some(100.0),
+            100.0,
+        ));
+        // Wheel scroll outside subtitle area does not pause Follow
+        assert!(!super::detect_manual_subtitle_scroll(
+            &mut bar_dragging,
+            outer,
+            inner,
+            Some(super::egui::pos2(400.0, 200.0)),
+            false,
+            false,
+            -24.0,
+            Some(100.0),
+            100.0,
+        ));
+        // Scrollbar drag pauses Follow
+        assert!(!super::detect_manual_subtitle_scroll(
+            &mut bar_dragging,
+            outer,
+            inner,
+            Some(super::egui::pos2(292.0, 150.0)),
+            true,
+            true,
+            0.0,
+            Some(100.0),
+            100.0,
+        ));
+        assert!(bar_dragging);
+        assert!(super::detect_manual_subtitle_scroll(
+            &mut bar_dragging,
+            outer,
+            inner,
+            Some(super::egui::pos2(292.0, 180.0)),
+            true,
+            false,
+            0.0,
+            Some(100.0),
+            145.0,
+        ));
     }
 
     #[test]
@@ -4237,6 +4686,9 @@ mod tests {
                 Some(ExportJobState {
                     kind: ExportJobKind::Export,
                     progress: 0.45,
+                    start_ms: 0,
+                    end_ms: 1000,
+                    audio_stream_index: 0,
                 })
             ),
             ClipCardStatus::Exporting(0.45)
@@ -4247,6 +4699,9 @@ mod tests {
                 Some(ExportJobState {
                     kind: ExportJobKind::Clipboard,
                     progress: 0.75,
+                    start_ms: 0,
+                    end_ms: 1000,
+                    audio_stream_index: 0,
                 })
             ),
             ClipCardStatus::PreparingClipboard(0.75)

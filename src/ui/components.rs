@@ -54,24 +54,55 @@ pub fn badge(ui: &mut egui::Ui, text: &str, tone: BadgeTone) {
         });
 }
 
+#[derive(Clone, Copy)]
+struct ButtonStateColors {
+    fill: Color32,
+    border: Color32,
+    text: Color32,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonPalette {
+    inactive: ButtonStateColors,
+    hovered: ButtonStateColors,
+    active: ButtonStateColors,
+}
+
+fn apply_button_widget_visuals(
+    visuals: &mut egui::style::WidgetVisuals,
+    colors: ButtonStateColors,
+    radius: CornerRadius,
+) {
+    visuals.bg_fill = colors.fill;
+    visuals.weak_bg_fill = colors.fill;
+    visuals.bg_stroke = Stroke::new(1.0, colors.border);
+    visuals.fg_stroke = Stroke::new(1.0, colors.text);
+    visuals.corner_radius = radius;
+}
+
 fn styled_button(
     ui: &mut egui::Ui,
     enabled: bool,
     label: &str,
-    fill: Color32,
-    border: Color32,
-    text_color: Color32,
+    palette: ButtonPalette,
 ) -> egui::Response {
-    let (actual_fill, actual_border, actual_text) = if enabled {
-        (fill, border, text_color)
-    } else {
-        (theme::BG_PANEL, theme::BORDER, theme::TEXT_MUTED)
+    let radius = CornerRadius::same(6);
+    let disabled = ButtonStateColors {
+        fill: theme::BG_PANEL,
+        border: theme::BORDER,
+        text: theme::TEXT_MUTED,
     };
-    let button = egui::Button::new(egui::RichText::new(label).color(actual_text))
-        .fill(actual_fill)
-        .stroke(Stroke::new(1.0, actual_border))
-        .corner_radius(CornerRadius::same(6));
-    ui.add_enabled(enabled, button)
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        apply_button_widget_visuals(&mut widgets.noninteractive, disabled, radius);
+        apply_button_widget_visuals(&mut widgets.inactive, palette.inactive, radius);
+        apply_button_widget_visuals(&mut widgets.hovered, palette.hovered, radius);
+        apply_button_widget_visuals(&mut widgets.active, palette.active, radius);
+
+        let button = egui::Button::new(label).corner_radius(radius);
+        ui.add_enabled(enabled, button)
+    })
+    .inner
 }
 
 /// Renders a primary sky-accented action button.
@@ -80,9 +111,23 @@ pub fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Re
         ui,
         enabled,
         label,
-        theme::ACCENT,
-        theme::ACCENT_BRIGHT,
-        Color32::WHITE,
+        ButtonPalette {
+            inactive: ButtonStateColors {
+                fill: theme::ACCENT,
+                border: theme::ACCENT_BRIGHT,
+                text: Color32::WHITE,
+            },
+            hovered: ButtonStateColors {
+                fill: Color32::from_rgb(0x0E, 0x98, 0xDC),
+                border: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                text: Color32::WHITE,
+            },
+            active: ButtonStateColors {
+                fill: Color32::from_rgb(0x03, 0x69, 0xA1),
+                border: Color32::WHITE,
+                text: Color32::WHITE,
+            },
+        },
     )
 }
 
@@ -92,9 +137,23 @@ pub fn ghost_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Resp
         ui,
         enabled,
         label,
-        theme::BG_PANEL,
-        theme::BORDER,
-        theme::TEXT_PRIMARY,
+        ButtonPalette {
+            inactive: ButtonStateColors {
+                fill: theme::BG_PANEL,
+                border: theme::BORDER,
+                text: theme::TEXT_PRIMARY,
+            },
+            hovered: ButtonStateColors {
+                fill: theme::BG_CARD_HOVER,
+                border: theme::ACCENT_BRIGHT,
+                text: theme::TEXT_PRIMARY,
+            },
+            active: ButtonStateColors {
+                fill: theme::ACCENT,
+                border: theme::ACCENT_BRIGHT,
+                text: Color32::WHITE,
+            },
+        },
     )
 }
 
@@ -104,9 +163,23 @@ pub fn danger_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Res
         ui,
         enabled,
         label,
-        Color32::from_rgb(0x3B, 0x18, 0x1B),
-        theme::DANGER,
-        Color32::from_rgb(0xFE, 0xCA, 0xCA),
+        ButtonPalette {
+            inactive: ButtonStateColors {
+                fill: Color32::from_rgb(0x3B, 0x18, 0x1B),
+                border: theme::DANGER,
+                text: Color32::from_rgb(0xFE, 0xCA, 0xCA),
+            },
+            hovered: ButtonStateColors {
+                fill: Color32::from_rgb(0x52, 0x1E, 0x23),
+                border: Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                text: Color32::WHITE,
+            },
+            active: ButtonStateColors {
+                fill: Color32::from_rgb(0x7F, 0x1D, 0x1D),
+                border: Color32::from_rgb(0xFE, 0xCA, 0xCA),
+                text: Color32::WHITE,
+            },
+        },
     )
 }
 
@@ -457,6 +530,52 @@ mod tests {
                 right_rect.max.x,
                 max_x
             );
+        });
+    }
+
+    #[test]
+    fn styled_button_scopes_distinct_hover_and_active_visuals() {
+        run_ui_frame(|ui| {
+            let before_inactive = ui.visuals().widgets.inactive.weak_bg_fill;
+            let _ = primary_button(ui, true, "Save");
+            let _ = ghost_button(ui, true, "Cancel");
+            let _ = danger_button(ui, true, "Delete");
+            // Parent ui visuals must remain unmodified after scoped styled buttons.
+            assert_eq!(ui.visuals().widgets.inactive.weak_bg_fill, before_inactive);
+
+            ui.scope(|ui| {
+                let mut widgets = ui.visuals().widgets.clone();
+                apply_button_widget_visuals(
+                    &mut widgets.inactive,
+                    ButtonStateColors {
+                        fill: theme::ACCENT,
+                        border: theme::ACCENT_BRIGHT,
+                        text: Color32::WHITE,
+                    },
+                    CornerRadius::same(6),
+                );
+                apply_button_widget_visuals(
+                    &mut widgets.hovered,
+                    ButtonStateColors {
+                        fill: Color32::from_rgb(0x0E, 0x98, 0xDC),
+                        border: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                        text: Color32::WHITE,
+                    },
+                    CornerRadius::same(6),
+                );
+                apply_button_widget_visuals(
+                    &mut widgets.active,
+                    ButtonStateColors {
+                        fill: Color32::from_rgb(0x03, 0x69, 0xA1),
+                        border: Color32::WHITE,
+                        text: Color32::WHITE,
+                    },
+                    CornerRadius::same(6),
+                );
+                assert_ne!(widgets.inactive.weak_bg_fill, widgets.hovered.weak_bg_fill);
+                assert_ne!(widgets.hovered.weak_bg_fill, widgets.active.weak_bg_fill);
+                assert_ne!(widgets.inactive.bg_stroke, widgets.hovered.bg_stroke);
+            });
         });
     }
 }

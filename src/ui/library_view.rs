@@ -103,14 +103,17 @@ fn first_dropped_torrent(dropped: &[egui::DroppedFileHandle]) -> Option<PathBuf>
     })
 }
 
-fn entry_tooltip(entry: &TorrentEntry) -> String {
+fn entry_tooltip(entry: &TorrentEntry, tr: &Strings) -> String {
     let source_line = match &entry.source {
-        TorrentSource::Magnet { uri } => format!("Magnet: {uri}"),
+        TorrentSource::Magnet { uri } => format!("{} {uri}", tr.tooltip_magnet_prefix),
         TorrentSource::TorrentFile { original_path, .. } => {
-            format!("File: {}", original_path.display())
+            format!("{} {}", tr.tooltip_file_prefix, original_path.display())
         }
     };
-    format!("{}\nInfo hash: {}\n{source_line}", entry.name, entry.info_hash)
+    format!(
+        "{}\n{} {}\n{source_line}",
+        entry.name, tr.tooltip_info_hash_prefix, entry.info_hash
+    )
 }
 
 fn handle_torrent_drop(ui: &egui::Ui, app: &mut TorrNReelApp, tr: &Strings) {
@@ -174,34 +177,51 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
 
     card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr.magnet_uri_label).color(theme::TEXT_MUTED));
-            let input_width = (ui.available_width() - 290.0).max(180.0);
-            let edit_resp = ui.add_enabled(
-                !is_busy,
-                egui::TextEdit::singleline(&mut app.magnet_input)
-                    .desired_width(input_width)
-                    .hint_text(tr.magnet_uri_hint),
+        let can_open_magnet = !is_busy && !app.magnet_input.trim().is_empty();
+
+        let (enter_trigger, (open_clicked, browse_clicked)) = egui::Sides::new()
+            .shrink_left()
+            .height(28.0)
+            .show(
+                ui,
+                |ui| {
+                    let prev_wrap = ui.style().wrap_mode;
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(egui::RichText::new(tr.magnet_uri_label).color(theme::TEXT_MUTED));
+                    ui.style_mut().wrap_mode = prev_wrap;
+
+                    let input_width = ui.available_width().max(120.0);
+                    let edit_resp = ui.add_enabled(
+                        !is_busy,
+                        egui::TextEdit::singleline(&mut app.magnet_input)
+                            .desired_width(input_width)
+                            .hint_text(tr.magnet_uri_hint),
+                    );
+                    let enter_pressed =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    enter_pressed && can_open_magnet
+                },
+                |ui| {
+                    let prev_wrap = ui.style().wrap_mode;
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let browse = ghost_button(ui, !is_busy, tr.browse_torrent_button).clicked();
+                    let open = primary_button(ui, can_open_magnet, tr.open_add_button).clicked();
+                    ui.style_mut().wrap_mode = prev_wrap;
+                    (open, browse)
+                },
             );
 
-            let can_open_magnet = !is_busy && !app.magnet_input.trim().is_empty();
-            let enter_pressed =
-                edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if primary_button(ui, can_open_magnet, tr.open_add_button).clicked()
-                || (enter_pressed && can_open_magnet)
-            {
-                let uri = app.magnet_input.trim().to_string();
-                app.open_magnet_uri(uri);
-            }
-
-            if ghost_button(ui, !is_busy, tr.browse_torrent_button).clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Torrent files", &["torrent"])
-                    .pick_file()
-            {
-                app.open_torrent_file(path);
-            }
-        });
+        if open_clicked || enter_trigger {
+            let uri = app.magnet_input.trim().to_string();
+            app.open_magnet_uri(uri);
+        }
+        if browse_clicked
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter(tr.torrent_files_filter, &["torrent"])
+                .pick_file()
+        {
+            app.open_torrent_file(path);
+        }
 
         ui.add_space(4.0);
         ui.label(
@@ -310,7 +330,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                             )
-                                            .on_hover_text(entry_tooltip(entry));
+                                            .on_hover_text(entry_tooltip(entry, tr));
                                         if title_resp.hovered() && !is_busy {
                                             ui.ctx()
                                                 .set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -480,5 +500,69 @@ mod tests {
         assert!(is_torrent_file(Path::new("C:/Downloads/SHOW.TORRENT")));
         assert!(!is_torrent_file(Path::new("movie.mkv")));
         assert!(!is_torrent_file(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn entry_tooltip_uses_localized_prefixes() {
+        let entry = TorrentEntry {
+            info_hash: "abcdef1234".to_string(),
+            name: "Sample".to_string(),
+            source: TorrentSource::Magnet {
+                uri: "magnet:?xt=urn:btih:abcdef1234".to_string(),
+            },
+            added_at: Utc::now(),
+            last_opened_at: Utc::now(),
+            video_count: 1,
+            clip_count: 0,
+        };
+        let ru = crate::ui::i18n::tr(crate::model::Language::Ru);
+        let tip = super::entry_tooltip(&entry, ru);
+        assert!(tip.contains(ru.tooltip_info_hash_prefix));
+        assert!(tip.contains(ru.tooltip_magnet_prefix));
+        assert!(!tip.contains("Info hash:"));
+        assert!(!tip.contains("Magnet:"));
+    }
+
+    #[test]
+    fn magnet_bar_fits_russian_labels_at_960px_width() {
+        let ctx = super::egui::Context::default();
+        let ru = crate::ui::i18n::tr(crate::model::Language::Ru);
+        let raw = super::egui::RawInput {
+            screen_rect: Some(super::egui::Rect::from_min_size(
+                super::egui::Pos2::ZERO,
+                super::egui::vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut magnet = String::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            let max_x = ui.available_rect_before_wrap().max.x;
+            let mut right_rect = super::egui::Rect::NOTHING;
+            super::egui::Sides::new()
+                .shrink_left()
+                .height(28.0)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.style_mut().wrap_mode = Some(super::egui::TextWrapMode::Extend);
+                        ui.label(ru.magnet_uri_label);
+                        let w = ui.available_width().max(120.0);
+                        ui.add(super::egui::TextEdit::singleline(&mut magnet).desired_width(w));
+                    },
+                    |ui| {
+                        ui.style_mut().wrap_mode = Some(super::egui::TextWrapMode::Extend);
+                        let _ = super::ghost_button(ui, true, ru.browse_torrent_button);
+                        let _ = super::primary_button(ui, true, ru.open_add_button);
+                        right_rect = ui.min_rect();
+                    },
+                );
+            assert!(
+                right_rect.max.x <= max_x + 1.0,
+                "Russian magnet bar overflowed 960px width: {} > {}",
+                right_rect.max.x,
+                max_x
+            );
+        });
+        out.textures_delta.clear();
     }
 }

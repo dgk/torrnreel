@@ -38,6 +38,228 @@ pub enum ExportJobKind {
 pub struct ExportJobState {
     pub kind: ExportJobKind,
     pub progress: f32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub audio_stream_index: usize,
+}
+
+fn clip_matches_export_params(
+    clip: &ClipRecord,
+    expected_start_ms: u64,
+    expected_end_ms: u64,
+    expected_audio_stream_index: usize,
+) -> bool {
+    clip.start_ms == expected_start_ms
+        && clip.end_ms == expected_end_ms
+        && clip.audio_stream_index == expected_audio_stream_index
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportFinishedEffect {
+    None,
+    PersistInMemory {
+        clips: Vec<ClipRecord>,
+        total_clip_count: usize,
+    },
+    CopiedToClipboardToast,
+    CopiedToClipboardPersistInMemory {
+        clips: Vec<ClipRecord>,
+        total_clip_count: usize,
+    },
+    BannerError(String),
+}
+
+enum StateExportOutcome {
+    NotApplied,
+    Updated {
+        clips: Vec<ClipRecord>,
+        total_clip_count: usize,
+        copied: bool,
+    },
+    BannerError(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_export_to_state(
+    state: &mut TorrentState,
+    store: &ProjectStore,
+    lang: crate::model::Language,
+    kind: ExportJobKind,
+    file_id: usize,
+    clip_id: &str,
+    expected_start_ms: u64,
+    expected_end_ms: u64,
+    expected_audio_stream_index: usize,
+    output_path: PathBuf,
+    copy_file_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> StateExportOutcome {
+    match kind {
+        ExportJobKind::Export => {
+            let Some(video) = state.videos.iter_mut().find(|v| v.file_id == file_id) else {
+                return StateExportOutcome::NotApplied;
+            };
+            let Some(clip) = video.clips.iter_mut().find(|c| c.id == clip_id) else {
+                return StateExportOutcome::NotApplied;
+            };
+            if !clip_matches_export_params(
+                clip,
+                expected_start_ms,
+                expected_end_ms,
+                expected_audio_stream_index,
+            ) {
+                return StateExportOutcome::NotApplied;
+            }
+            mark_clip_exported(clip, output_path);
+            store.remove_clipboard_clip(clip_id);
+            let clips = video.clips.clone();
+            let total_clip_count = state.videos.iter().map(|v| v.clips.len()).sum();
+            StateExportOutcome::Updated {
+                clips,
+                total_clip_count,
+                copied: false,
+            }
+        }
+        ExportJobKind::Clipboard => {
+            let matches_clip = state
+                .videos
+                .iter()
+                .find(|v| v.file_id == file_id)
+                .and_then(|v| v.clips.iter().find(|c| c.id == clip_id))
+                .is_some_and(|c| {
+                    clip_matches_export_params(
+                        c,
+                        expected_start_ms,
+                        expected_end_ms,
+                        expected_audio_stream_index,
+                    )
+                });
+            if !matches_clip {
+                store.remove_clipboard_clip(clip_id);
+                return StateExportOutcome::NotApplied;
+            }
+            if let Err(err) = copy_file_fn(&output_path) {
+                return StateExportOutcome::BannerError(ui::i18n::clipboard_copy_failed(
+                    lang, &err,
+                ));
+            }
+            let Some(video) = state.videos.iter_mut().find(|v| v.file_id == file_id) else {
+                return StateExportOutcome::NotApplied;
+            };
+            let Some(clip) = video.clips.iter_mut().find(|c| c.id == clip_id) else {
+                return StateExportOutcome::NotApplied;
+            };
+            mark_clip_copied_to_clipboard(clip);
+            let clips = video.clips.clone();
+            let total_clip_count = state.videos.iter().map(|v| v.clips.len()).sum();
+            StateExportOutcome::Updated {
+                clips,
+                total_clip_count,
+                copied: true,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_export_finished(
+    in_memory_state: Option<&mut TorrentState>,
+    store: &ProjectStore,
+    lang: crate::model::Language,
+    kind: ExportJobKind,
+    info_hash: &str,
+    file_id: usize,
+    clip_id: &str,
+    expected_start_ms: u64,
+    expected_end_ms: u64,
+    expected_audio_stream_index: usize,
+    output_path: PathBuf,
+    copy_file_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> ExportFinishedEffect {
+    if let Some(state) = in_memory_state.filter(|s| s.info_hash.eq_ignore_ascii_case(info_hash)) {
+        return match apply_export_to_state(
+            state,
+            store,
+            lang,
+            kind,
+            file_id,
+            clip_id,
+            expected_start_ms,
+            expected_end_ms,
+            expected_audio_stream_index,
+            output_path,
+            copy_file_fn,
+        ) {
+            StateExportOutcome::NotApplied => ExportFinishedEffect::None,
+            StateExportOutcome::BannerError(err) => ExportFinishedEffect::BannerError(err),
+            StateExportOutcome::Updated {
+                clips,
+                total_clip_count,
+                copied: false,
+            } => ExportFinishedEffect::PersistInMemory {
+                clips,
+                total_clip_count,
+            },
+            StateExportOutcome::Updated {
+                clips,
+                total_clip_count,
+                copied: true,
+            } => ExportFinishedEffect::CopiedToClipboardPersistInMemory {
+                clips,
+                total_clip_count,
+            },
+        };
+    }
+
+    let Ok(mut disk_state) = store.load_torrent_state(info_hash) else {
+        return ExportFinishedEffect::None;
+    };
+    match apply_export_to_state(
+        &mut disk_state,
+        store,
+        lang,
+        kind,
+        file_id,
+        clip_id,
+        expected_start_ms,
+        expected_end_ms,
+        expected_audio_stream_index,
+        output_path,
+        copy_file_fn,
+    ) {
+        StateExportOutcome::NotApplied => ExportFinishedEffect::None,
+        StateExportOutcome::BannerError(err) => ExportFinishedEffect::BannerError(err),
+        StateExportOutcome::Updated { copied, .. } => {
+            let _ = store.save_torrent_state(&disk_state);
+            if copied {
+                ExportFinishedEffect::CopiedToClipboardToast
+            } else {
+                ExportFinishedEffect::None
+            }
+        }
+    }
+}
+
+fn process_preview_position(player_ui: &mut PlayerUiState, pos_ms: u64) -> PreviewAction {
+    if player_ui.awaiting_preview_seek {
+        if pos_ms < player_ui.clip_end_ms {
+            player_ui.awaiting_preview_seek = false;
+        } else {
+            return PreviewAction::None;
+        }
+    }
+    apply_preview_position(
+        player_ui.preview_playing,
+        player_ui.preview_loop,
+        pos_ms,
+        player_ui.clip_start_ms,
+        player_ui.clip_end_ms,
+    )
+}
+
+fn handle_preview_playback_state_changed(player_ui: &mut PlayerUiState, playing: bool) {
+    if !playing && !player_ui.awaiting_preview_seek {
+        player_ui.preview_playing = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +604,9 @@ enum AppAsyncEvent {
         info_hash: String,
         file_id: usize,
         clip_id: String,
+        expected_start_ms: u64,
+        expected_end_ms: u64,
+        expected_audio_stream_index: usize,
         result: Result<PathBuf, String>,
     },
     FullDownloadError {
@@ -551,7 +776,10 @@ impl TorrNReelApp {
                 }
             }
             Err(err) => {
-                self.banner_error = Some(format!("Failed to save settings: {err}"));
+                self.banner_error = Some(ui::i18n::save_settings_failed(
+                    self.settings.language,
+                    &err.to_string(),
+                ));
             }
         }
     }
@@ -577,7 +805,8 @@ impl TorrNReelApp {
             return;
         }
         self.banner_error = None;
-        self.opening_torrent = Some(format!("Opening {}...", path.display()));
+        let display = path.display().to_string();
+        self.opening_torrent = Some(ui::i18n::opening_target(self.settings.language, &display));
         self.spawn_open_source(TorrentSource::TorrentFile {
             original_path: path.clone(),
             stored_path: path,
@@ -590,7 +819,10 @@ impl TorrNReelApp {
             return;
         }
         self.banner_error = None;
-        self.opening_torrent = Some(format!("Opening {}...", entry.name));
+        self.opening_torrent = Some(ui::i18n::opening_target(
+            self.settings.language,
+            &entry.name,
+        ));
         self.spawn_open_source(entry.source.clone());
     }
 
@@ -766,6 +998,7 @@ impl TorrNReelApp {
                 self.active_segment_id = None;
                 self.pending_single_open_task = None;
                 self.pending_open_target_ms = None;
+                self.pending_cue_action = None;
                 self.active_subtitles.clear();
                 self.active_subtitle_source = None;
                 self.loading_subtitle_source = None;
@@ -1304,7 +1537,10 @@ impl TorrNReelApp {
                 }
             }
             Err(err) => {
-                self.banner_error = Some(format!("Failed to start chunk download: {err:#}"));
+                self.banner_error = Some(ui::i18n::start_chunk_failed(
+                    self.settings.language,
+                    &format!("{err:#}"),
+                ));
             }
         }
     }
@@ -1396,7 +1632,9 @@ impl TorrNReelApp {
 
         if duration_ms == 0 {
             self.banner_error = Some(
-                "Video duration is not probed yet. Wait for probing or click Retry.".to_string(),
+                ui::i18n::tr(self.settings.language)
+                    .err_video_duration_not_probed
+                    .to_string(),
             );
             return;
         }
@@ -1690,20 +1928,34 @@ impl TorrNReelApp {
         }
         self.seek_global(start_ms);
         self.player_ui.preview_playing = true;
+        self.player_ui.awaiting_preview_seek = true;
         let _ = self.player.send(PlayerCommand::Play);
     }
 
     /// Clears clip In-to-Out preview playback mode.
     pub fn stop_clip_preview(&mut self) {
         self.player_ui.preview_playing = false;
+        self.player_ui.awaiting_preview_seek = false;
     }
 
     /// Creates or updates the active `ClipRecord` and persists `state.json` and `library.json`.
     pub fn save_active_clip(&mut self) -> Option<String> {
+        if self
+            .player_ui
+            .editing_clip_id
+            .as_ref()
+            .is_some_and(|id| self.exporting_clips.contains_key(id))
+        {
+            return None;
+        }
         let start_ms = self.player_ui.clip_start_ms;
         let end_ms = self.player_ui.clip_end_ms;
         if end_ms <= start_ms {
-            self.banner_error = Some("Clip End must be greater than Clip Start.".to_string());
+            self.banner_error = Some(
+                ui::i18n::tr(self.settings.language)
+                    .err_clip_end_before_start
+                    .to_string(),
+            );
             return None;
         }
         let info_hash = self.opened_torrent.as_ref()?.info_hash.clone();
@@ -1796,10 +2048,23 @@ impl TorrNReelApp {
 
     /// Saves/updates the active clip and runs `clip_exporter::export_clip` in the background.
     pub fn export_active_clip(&mut self) {
+        if self
+            .player_ui
+            .editing_clip_id
+            .as_ref()
+            .is_some_and(|id| self.exporting_clips.contains_key(id))
+        {
+            return;
+        }
         let Some(clip_id) = self.save_active_clip() else {
             return;
         };
-        if self.exporting_clips.contains_key(&clip_id) {
+        self.export_saved_clip(&clip_id);
+    }
+
+    /// Exports a saved clip's MP4 directly without mutating markers or forcing a playback jump.
+    pub fn export_saved_clip(&mut self, clip_id: &str) {
+        if self.exporting_clips.contains_key(clip_id) {
             return;
         }
         let (Some(opened), Some(file_id)) = (&self.opened_torrent, self.active_video_id) else {
@@ -1828,11 +2093,26 @@ impl TorrNReelApp {
             &clip.title,
         );
         let output_path = self.store.clips_dir().join(out_name);
-        self.spawn_clip_render_job(ExportJobKind::Export, info_hash, file_id, &v_state, &clip, output_path);
+        self.spawn_clip_render_job(
+            ExportJobKind::Export,
+            info_hash,
+            file_id,
+            &v_state,
+            &clip,
+            output_path,
+        );
     }
 
     /// Saves/updates the active clip and copies its MP4 to the OS clipboard (encoding to cache if needed).
     pub fn copy_active_clip_to_clipboard(&mut self) {
+        if self
+            .player_ui
+            .editing_clip_id
+            .as_ref()
+            .is_some_and(|id| self.exporting_clips.contains_key(id))
+        {
+            return;
+        }
         let Some(clip_id) = self.save_active_clip() else {
             return;
         };
@@ -1882,7 +2162,10 @@ impl TorrNReelApp {
                 true
             }
             Err(err) => {
-                self.banner_error = Some(format!("Failed to copy clip to clipboard: {err:#}"));
+                self.banner_error = Some(ui::i18n::clipboard_copy_failed(
+                    self.settings.language,
+                    &format!("{err:#}"),
+                ));
                 false
             }
         }
@@ -1918,24 +2201,36 @@ impl TorrNReelApp {
 
         let Some((source_path, segment_start_ms)) = covering_source else {
             self.banner_error = Some(
-                "No downloaded segment covers the full Start–End range. Expand or download the range first."
+                ui::i18n::tr(self.settings.language)
+                    .err_no_segment_covers_clip
                     .to_string(),
             );
             return;
         };
 
         let clip_id = clip.id.clone();
+        let expected_start_ms = clip.start_ms;
+        let expected_end_ms = clip.end_ms;
+        let expected_audio_stream_index = clip.audio_stream_index;
         let req = ExportRequest {
             source_path,
             segment_start_ms,
-            clip_start_ms: clip.start_ms,
-            clip_end_ms: clip.end_ms,
-            audio_stream_index: clip.audio_stream_index,
+            clip_start_ms: expected_start_ms,
+            clip_end_ms: expected_end_ms,
+            audio_stream_index: expected_audio_stream_index,
             output_path,
         };
 
-        self.exporting_clips
-            .insert(clip_id.clone(), ExportJobState { kind, progress: 0.0 });
+        self.exporting_clips.insert(
+            clip_id.clone(),
+            ExportJobState {
+                kind,
+                progress: 0.0,
+                start_ms: expected_start_ms,
+                end_ms: expected_end_ms,
+                audio_stream_index: expected_audio_stream_index,
+            },
+        );
         let ui_tx = self.ui_tx.clone();
         let repaint = self.repaint_trigger();
 
@@ -1965,6 +2260,9 @@ impl TorrNReelApp {
                 info_hash,
                 file_id,
                 clip_id,
+                expected_start_ms,
+                expected_end_ms,
+                expected_audio_stream_index,
                 result: mapped,
             });
             repaint();
@@ -2154,6 +2452,9 @@ impl TorrNReelApp {
                         } else {
                             None
                         };
+                        if cue_seek_ms.is_some() {
+                            self.stop_clip_preview();
+                        }
                         let initial_pos = if let Some(seek_ms) = cue_seek_ms {
                             Some(seek_ms)
                         } else if outcome.currently_open_was_absorbed {
@@ -2298,6 +2599,7 @@ impl TorrNReelApp {
                 self.pending_single_open_task = None;
                 self.pending_open_target_ms = None;
                 self.pending_cue_action = None;
+                self.pending_cue_action = None;
                 self.clipboard_toast = None;
 
                 if next_screen == Screen::Player
@@ -2420,55 +2722,37 @@ impl TorrNReelApp {
                 info_hash,
                 file_id,
                 clip_id,
+                expected_start_ms,
+                expected_end_ms,
+                expected_audio_stream_index,
                 result,
             } => {
                 self.exporting_clips.remove(&clip_id);
-                match (kind, result) {
-                    (ExportJobKind::Export, Ok(output_path)) => {
-                        let updated_info = self
-                            .torrent_state
-                            .as_mut()
-                            .filter(|s| s.info_hash == info_hash)
-                            .and_then(|s| s.videos.iter_mut().find(|v| v.file_id == file_id))
-                            .and_then(|v| {
-                                let clip = v.clips.iter_mut().find(|c| c.id == clip_id)?;
-                                mark_clip_exported(clip, output_path);
-                                Some(v.clips.clone())
-                            });
-                        if let Some(clips) = updated_info {
-                            self.store.remove_clipboard_clip(&clip_id);
-                            let total_clip_count = self
-                                .torrent_state
-                                .as_ref()
-                                .map_or(0, |s| s.videos.iter().map(|v| v.clips.len()).sum());
-                            self.persist_video_clips(&info_hash, file_id, clips, total_clip_count);
-                        }
-                    }
-                    (ExportJobKind::Clipboard, Ok(final_path)) => {
-                        let clip_exists = self
-                            .torrent_state
-                            .as_ref()
-                            .filter(|s| s.info_hash == info_hash)
-                            .and_then(|s| s.videos.iter().find(|v| v.file_id == file_id))
-                            .is_some_and(|v| v.clips.iter().any(|c| c.id == clip_id));
-                        if !clip_exists {
-                            self.store.remove_clipboard_clip(&clip_id);
-                        } else if self.copy_existing_file_to_clipboard(&final_path) {
-                            let updated_info = self
-                                .torrent_state
-                                .as_mut()
-                                .filter(|s| s.info_hash == info_hash)
-                                .and_then(|s| s.videos.iter_mut().find(|v| v.file_id == file_id))
-                                .and_then(|v| {
-                                    let clip = v.clips.iter_mut().find(|c| c.id == clip_id)?;
-                                    mark_clip_copied_to_clipboard(clip);
-                                    Some(v.clips.clone())
-                                });
-                            if let Some(clips) = updated_info {
-                                let total_clip_count = self
-                                    .torrent_state
-                                    .as_ref()
-                                    .map_or(0, |s| s.videos.iter().map(|v| v.clips.len()).sum());
+                match result {
+                    Ok(output_path) => {
+                        let effect = finalize_export_finished(
+                            self.torrent_state.as_mut(),
+                            &self.store,
+                            self.settings.language,
+                            kind,
+                            &info_hash,
+                            file_id,
+                            &clip_id,
+                            expected_start_ms,
+                            expected_end_ms,
+                            expected_audio_stream_index,
+                            output_path,
+                            |path| {
+                                clipboard::copy_file_to_clipboard(path)
+                                    .map_err(|err| format!("{err:#}"))
+                            },
+                        );
+                        match effect {
+                            ExportFinishedEffect::None => {}
+                            ExportFinishedEffect::PersistInMemory {
+                                clips,
+                                total_clip_count,
+                            } => {
                                 self.persist_video_clips(
                                     &info_hash,
                                     file_id,
@@ -2476,13 +2760,41 @@ impl TorrNReelApp {
                                     total_clip_count,
                                 );
                             }
+                            ExportFinishedEffect::CopiedToClipboardToast => {
+                                let msg = ui::i18n::tr(self.settings.language)
+                                    .copied_to_clipboard_toast
+                                    .to_string();
+                                self.clipboard_toast = Some((msg, Instant::now()));
+                            }
+                            ExportFinishedEffect::CopiedToClipboardPersistInMemory {
+                                clips,
+                                total_clip_count,
+                            } => {
+                                let msg = ui::i18n::tr(self.settings.language)
+                                    .copied_to_clipboard_toast
+                                    .to_string();
+                                self.clipboard_toast = Some((msg, Instant::now()));
+                                self.persist_video_clips(
+                                    &info_hash,
+                                    file_id,
+                                    clips,
+                                    total_clip_count,
+                                );
+                            }
+                            ExportFinishedEffect::BannerError(err) => {
+                                self.banner_error = Some(err);
+                            }
                         }
                     }
-                    (ExportJobKind::Export, Err(err)) => {
-                        self.banner_error = Some(format!("Clip export failed: {err}"));
-                    }
-                    (ExportJobKind::Clipboard, Err(err)) => {
-                        self.banner_error = Some(format!("Clipboard clip export failed: {err}"));
+                    Err(err) => {
+                        self.banner_error = Some(match kind {
+                            ExportJobKind::Export => {
+                                ui::i18n::clip_export_failed(self.settings.language, &err)
+                            }
+                            ExportJobKind::Clipboard => {
+                                ui::i18n::clipboard_export_failed(self.settings.language, &err)
+                            }
+                        });
                     }
                 }
             }
@@ -2500,18 +2812,17 @@ impl TorrNReelApp {
     }
 
     fn handle_player_position(&mut self, pos_ms: u64) {
-        self.player_position_ms = pos_ms;
-        match apply_preview_position(
-            self.player_ui.preview_playing,
-            self.player_ui.preview_loop,
-            pos_ms,
-            self.player_ui.clip_start_ms,
-            self.player_ui.clip_end_ms,
-        ) {
+        let was_awaiting_seek = self.player_ui.awaiting_preview_seek;
+        let action = process_preview_position(&mut self.player_ui, pos_ms);
+        if !(was_awaiting_seek && self.player_ui.awaiting_preview_seek) {
+            self.player_position_ms = pos_ms;
+        }
+        match action {
             PreviewAction::None => {}
             PreviewAction::LoopTo(start) => {
                 self.seek_global(start);
                 self.player_ui.preview_playing = true;
+                self.player_ui.awaiting_preview_seek = true;
             }
             PreviewAction::PauseAt(end) => {
                 self.stop_clip_preview();
@@ -2557,6 +2868,7 @@ impl TorrNReelApp {
             }
             PlayerEvent::PlaybackStateChanged { playing } => {
                 self.player_playing = playing;
+                handle_preview_playback_state_changed(&mut self.player_ui, playing);
                 self.cleanup_pending_deletes();
             }
             PlayerEvent::StepFrameResult { landed_ms, .. } => {
@@ -3278,5 +3590,186 @@ mod tests {
             10_000,
             40_000
         ));
+    }
+
+    #[test]
+    fn export_finished_verifies_clip_params_and_falls_back_to_store_when_in_library() {
+        use super::{ExportFinishedEffect, ExportJobKind, finalize_export_finished};
+        use crate::model::{Language, TorrentState};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::with_root(tmp.path().to_path_buf()).unwrap();
+        let info_hash = "0123456789abcdef0123456789abcdef01234567";
+
+        let clip = ClipRecord {
+            id: "clip-1".to_string(),
+            title: "Clip".to_string(),
+            start_ms: 10_000,
+            end_ms: 20_000,
+            audio_stream_index: 1,
+            exported_mp4_path: Some(tmp.path().join("old.mp4")),
+            export_outdated: true,
+            copied_to_clipboard: false,
+            updated_at: Utc::now(),
+        };
+        let state = TorrentState {
+            info_hash: info_hash.to_string(),
+            videos: vec![VideoFileState {
+                file_id: 7,
+                relative_path: PathBuf::from("movie.mkv"),
+                size_bytes: 1_000_000,
+                probe: None,
+                selected_subtitle_file_id: None,
+                selected_embedded_subtitle_index: None,
+                is_fully_downloaded: false,
+                segments: vec![],
+                clips: vec![clip],
+            }],
+        };
+        store.save_torrent_state(&state).unwrap();
+
+        // 1. Param mismatch on Export does NOT clear export_outdated or overwrite path.
+        let mut mem_state = state.clone();
+        let effect = finalize_export_finished(
+            Some(&mut mem_state),
+            &store,
+            Language::En,
+            ExportJobKind::Export,
+            info_hash,
+            7,
+            "clip-1",
+            10_000,
+            25_000, // mismatched end_ms
+            1,
+            tmp.path().join("new.mp4"),
+            |_| Ok(()),
+        );
+        assert_eq!(effect, ExportFinishedEffect::None);
+        assert!(mem_state.videos[0].clips[0].export_outdated);
+        assert_eq!(
+            mem_state.videos[0].clips[0].exported_mp4_path,
+            Some(tmp.path().join("old.mp4"))
+        );
+
+        // 2. Fallback to ProjectStore when torrent_state is None (e.g. navigated to Library):
+        // Clipboard job copies to OS clipboard, sets copied_to_clipboard=true, persists, and keeps cache file.
+        std::fs::create_dir_all(store.clipboard_cache_dir()).unwrap();
+        let cache_file = store.clipboard_clip_path("clip-1");
+        std::fs::write(&cache_file, b"mp4-bytes").unwrap();
+        let copied_called = AtomicBool::new(false);
+
+        let clip_effect = finalize_export_finished(
+            None,
+            &store,
+            Language::En,
+            ExportJobKind::Clipboard,
+            info_hash,
+            7,
+            "clip-1",
+            10_000,
+            20_000,
+            1,
+            cache_file.clone(),
+            |p| {
+                assert_eq!(p, cache_file);
+                copied_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(clip_effect, ExportFinishedEffect::CopiedToClipboardToast);
+        assert!(copied_called.load(Ordering::SeqCst));
+        assert!(cache_file.is_file());
+        let reloaded = store.load_torrent_state(info_hash).unwrap();
+        assert!(reloaded.videos[0].clips[0].copied_to_clipboard);
+
+        // 3. Export fallback persists exported_mp4_path and clears export_outdated when torrent_state is different.
+        let mut other_state = TorrentState {
+            info_hash: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
+            videos: vec![],
+        };
+        let exported_path = tmp.path().join("final.mp4");
+        let export_effect = finalize_export_finished(
+            Some(&mut other_state),
+            &store,
+            Language::En,
+            ExportJobKind::Export,
+            info_hash,
+            7,
+            "clip-1",
+            10_000,
+            20_000,
+            1,
+            exported_path.clone(),
+            |_| Ok(()),
+        );
+        assert_eq!(export_effect, ExportFinishedEffect::None);
+        let reloaded_after_export = store.load_torrent_state(info_hash).unwrap();
+        let saved_clip = &reloaded_after_export.videos[0].clips[0];
+        assert_eq!(saved_clip.exported_mp4_path, Some(exported_path));
+        assert!(!saved_clip.export_outdated);
+        assert!(!saved_clip.copied_to_clipboard);
+        assert!(!cache_file.exists());
+
+        // 4. Missing clip in stored state deletes freshly rendered clipboard cache file without copying.
+        let orphan_cache = store.clipboard_clip_path("missing-clip");
+        std::fs::write(&orphan_cache, b"orphan").unwrap();
+        let orphan_copied = AtomicBool::new(false);
+        let missing_effect = finalize_export_finished(
+            None,
+            &store,
+            Language::En,
+            ExportJobKind::Clipboard,
+            info_hash,
+            7,
+            "missing-clip",
+            10_000,
+            20_000,
+            1,
+            orphan_cache.clone(),
+            |_| {
+                orphan_copied.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(missing_effect, ExportFinishedEffect::None);
+        assert!(!orphan_copied.load(Ordering::SeqCst));
+        assert!(!orphan_cache.exists());
+    }
+
+    #[test]
+    fn preview_seek_guard_ignores_stale_positions_and_clears_on_eof() {
+        use super::{handle_preview_playback_state_changed, process_preview_position};
+        use crate::ui::player_view::{PlayerUiState, PreviewAction};
+
+        let mut ui = PlayerUiState::default();
+        ui.clip_start_ms = 10_000;
+        ui.clip_end_ms = 15_000;
+        ui.preview_playing = true;
+        ui.preview_loop = true;
+        ui.awaiting_preview_seek = true;
+
+        // Stale queued frames >= clip_end_ms while awaiting seek must not trigger duplicate LoopTo.
+        assert_eq!(process_preview_position(&mut ui, 15_020), PreviewAction::None);
+        assert!(ui.awaiting_preview_seek);
+        assert!(ui.preview_playing);
+
+        // Stale PlaybackStateChanged { playing: false } while awaiting seek does not drop preview_playing.
+        handle_preview_playback_state_changed(&mut ui, false);
+        assert!(ui.preview_playing);
+
+        // Once a frame < clip_end_ms arrives, guard clears.
+        assert_eq!(process_preview_position(&mut ui, 10_040), PreviewAction::None);
+        assert!(!ui.awaiting_preview_seek);
+
+        // Subsequent frame >= clip_end_ms triggers LoopTo.
+        assert_eq!(
+            process_preview_position(&mut ui, 15_005),
+            PreviewAction::LoopTo(10_000)
+        );
+
+        // Reaching EOF before clip_end_ms clears preview_playing when not awaiting a loop seek.
+        handle_preview_playback_state_changed(&mut ui, false);
+        assert!(!ui.preview_playing);
     }
 }

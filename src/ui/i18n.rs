@@ -69,6 +69,10 @@ pub struct Strings {
     pub remove_button: &'static str,
     pub remove_modal_title: &'static str,
     pub remove_keep_cache_button: &'static str,
+    pub tooltip_magnet_prefix: &'static str,
+    pub tooltip_file_prefix: &'static str,
+    pub tooltip_info_hash_prefix: &'static str,
+    pub torrent_files_filter: &'static str,
 
     // FilesView
     pub no_torrent_open: &'static str,
@@ -100,6 +104,16 @@ pub struct Strings {
     pub go_out_button: &'static str,
     pub volume_label: &'static str,
     pub audio_label: &'static str,
+    pub track_prefix: &'static str,
+    pub embedded_track_prefix: &'static str,
+    pub duration_unavailable: &'static str,
+    pub zoom_out_tooltip: &'static str,
+    pub zoom_in_tooltip: &'static str,
+    pub expand_forward_tooltip: &'static str,
+    pub expand_backward_tooltip: &'static str,
+    pub click_to_edit_timecode: &'static str,
+    pub step_back_frame_tooltip: &'static str,
+    pub step_forward_frame_tooltip: &'static str,
 
     // Timelines
     pub global_timeline_title: &'static str,
@@ -126,6 +140,9 @@ pub struct Strings {
     pub cue_set_in_tooltip: &'static str,
     pub cue_set_out_tooltip: &'static str,
     pub cue_use_as_clip_tooltip: &'static str,
+    pub no_embedded_subtitles_yet: &'static str,
+    pub cue_jump_tooltip: &'static str,
+    pub cue_download_open_tooltip: &'static str,
 
     // Clips & Export Panel + Clipboard + Modals
     pub clips_export_title: &'static str,
@@ -149,6 +166,9 @@ pub struct Strings {
     pub copied_to_clipboard_toast: &'static str,
     pub delete_clip_modal_title: &'static str,
     pub delete_clip_confirm_button: &'static str,
+    pub err_clip_end_before_start: &'static str,
+    pub err_no_segment_covers_clip: &'static str,
+    pub err_video_duration_not_probed: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -215,6 +235,10 @@ const EN: Strings = Strings {
     remove_button: "Remove",
     remove_modal_title: "Remove Torrent",
     remove_keep_cache_button: "Remove from library",
+    tooltip_magnet_prefix: "Magnet:",
+    tooltip_file_prefix: "File:",
+    tooltip_info_hash_prefix: "Info hash:",
+    torrent_files_filter: "Torrent files",
 
     no_torrent_open: "No torrent is currently open.",
     no_videos_found: "No supported video files were found in this torrent.",
@@ -244,6 +268,16 @@ const EN: Strings = Strings {
     go_out_button: "Go Out",
     volume_label: "Volume",
     audio_label: "Audio",
+    track_prefix: "Track",
+    embedded_track_prefix: "Embedded",
+    duration_unavailable: "Duration unavailable — probe video metadata first",
+    zoom_out_tooltip: "Zoom out",
+    zoom_in_tooltip: "Zoom in",
+    expand_forward_tooltip: "Expand active segment forward",
+    expand_backward_tooltip: "Expand active segment backward",
+    click_to_edit_timecode: "Click to edit timecode (HH:MM:SS.mmm)",
+    step_back_frame_tooltip: "-1 frame",
+    step_forward_frame_tooltip: "+1 frame",
 
     global_timeline_title: "Global Timeline",
     global_timeline_hint: "Click to jump/download • Drag to select a parallel range",
@@ -268,6 +302,9 @@ const EN: Strings = Strings {
     cue_set_in_tooltip: "Set In from cue",
     cue_set_out_tooltip: "Set Out from cue",
     cue_use_as_clip_tooltip: "Use cue as In–Out clip",
+    no_embedded_subtitles_yet: "No subtitles extracted yet. Download video segments or the full video to load embedded subtitles from downloaded blocks.",
+    cue_jump_tooltip: "Click to jump to timestamp",
+    cue_download_open_tooltip: "Click to download & open segment",
 
     clips_export_title: "Clips & Export",
     clip_title_label: "Title:",
@@ -290,6 +327,9 @@ const EN: Strings = Strings {
     copied_to_clipboard_toast: "MP4 copied to clipboard",
     delete_clip_modal_title: "Delete Clip",
     delete_clip_confirm_button: "Delete Clip",
+    err_clip_end_before_start: "Clip End must be greater than Clip Start.",
+    err_no_segment_covers_clip: "No downloaded segment covers the full Start–End range. Expand or download the range first.",
+    err_video_duration_not_probed: "Video duration is not probed yet. Wait for probing or click Retry.",
 };
 
 const RU: Strings = Strings {
@@ -356,6 +396,10 @@ const RU: Strings = Strings {
     remove_button: "Удалить",
     remove_modal_title: "Удалить торрент",
     remove_keep_cache_button: "Удалить из библиотеки",
+    tooltip_magnet_prefix: "Magnet-ссылка:",
+    tooltip_file_prefix: "Файл:",
+    tooltip_info_hash_prefix: "Инфо-хеш:",
+    torrent_files_filter: "Торрент-файлы",
 
     no_torrent_open: "Торрент сейчас не открыт.",
     no_videos_found: "В этом торренте не найдено поддерживаемых видеофайлов.",
@@ -385,6 +429,16 @@ const RU: Strings = Strings {
     go_out_button: "К концу",
     volume_label: "Громкость",
     audio_label: "Аудио",
+    track_prefix: "Дорожка",
+    embedded_track_prefix: "Встроенная",
+    duration_unavailable: "Длительность недоступна — сначала выполните анализ метаданных",
+    zoom_out_tooltip: "Уменьшить масштаб",
+    zoom_in_tooltip: "Увеличить масштаб",
+    expand_forward_tooltip: "Расширить активный сегмент вперёд",
+    expand_backward_tooltip: "Расширить активный сегмент назад",
+    click_to_edit_timecode: "Нажмите, чтобы ввести таймкод (ЧЧ:ММ:СС.ммм)",
+    step_back_frame_tooltip: "-1 кадр",
+    step_forward_frame_tooltip: "+1 кадр",
 
     global_timeline_title: "Общая шкала",
     global_timeline_hint: "Клик — переход/загрузка • Перетаскивание — диапазон",
@@ -409,6 +463,9 @@ const RU: Strings = Strings {
     cue_set_in_tooltip: "Задать начало по субтитру",
     cue_set_out_tooltip: "Задать конец по субтитру",
     cue_use_as_clip_tooltip: "Использовать субтитр как клип",
+    no_embedded_subtitles_yet: "Субтитры ещё не извлечены. Загрузите сегменты видео или всё видео, чтобы прочитать встроенные субтитры из загруженных блоков.",
+    cue_jump_tooltip: "Нажмите, чтобы перейти к отметке времени",
+    cue_download_open_tooltip: "Нажмите, чтобы загрузить и открыть сегмент",
 
     clips_export_title: "Клипы и экспорт",
     clip_title_label: "Название:",
@@ -431,6 +488,9 @@ const RU: Strings = Strings {
     copied_to_clipboard_toast: "MP4 скопирован в буфер обмена",
     delete_clip_modal_title: "Удалить клип",
     delete_clip_confirm_button: "Удалить клип",
+    err_clip_end_before_start: "Конец клипа должен быть больше начала.",
+    err_no_segment_covers_clip: "Ни один загруженный сегмент не покрывает весь диапазон Начало–Конец. Сначала расширьте или загрузите диапазон.",
+    err_video_duration_not_probed: "Длительность видео ещё не определена. Дождитесь анализа или нажмите «Повторить».",
 };
 
 /// Returns the static localization table for `lang`.
@@ -588,6 +648,151 @@ pub fn delete_clip_body(lang: Language, title: &str) -> String {
     }
 }
 
+/// Formats the status message when opening a torrent file or library entry.
+pub fn opening_target(lang: Language, target: &str) -> String {
+    match lang {
+        Language::En => format!("Opening {target}..."),
+        Language::Ru => format!("Открытие {target}..."),
+    }
+}
+
+/// Formats a numbered embedded subtitle track fallback label.
+pub fn embedded_track_numbered(lang: Language, one_based: usize) -> String {
+    format!("{} #{one_based}", tr(lang).embedded_track_prefix)
+}
+
+/// Formats the forward segment expansion button label (`+Ns →`).
+pub fn expand_forward_button(lang: Language, secs: u64) -> String {
+    match lang {
+        Language::En => format!("+{secs}s →"),
+        Language::Ru => format!("+{secs}с →"),
+    }
+}
+
+/// Formats the backward segment expansion button label (`← -Ns`).
+pub fn expand_backward_button(lang: Language, secs: u64) -> String {
+    match lang {
+        Language::En => format!("← -{secs}s"),
+        Language::Ru => format!("← -{secs}с"),
+    }
+}
+
+/// Formats the segment expansion task label (`Expand +Ns` / `Expand -Ns`).
+pub fn expand_task_label(lang: Language, signed_secs: i64) -> String {
+    match lang {
+        Language::En => format!("Expand {signed_secs:+}s"),
+        Language::Ru => format!("Расширение {signed_secs:+}с"),
+    }
+}
+
+/// Formats the warning shown when clip markers touch the edge of a partial segment.
+pub fn expand_segment_bounds_hint(lang: Language, secs: u64) -> String {
+    match lang {
+        Language::En => format!("Expand segment with -{secs}s / +{secs}s to widen bounds"),
+        Language::Ru => {
+            format!("Расширьте сегмент кнопками -{secs}с / +{secs}с, чтобы раздвинуть границы")
+        }
+    }
+}
+
+/// Formats the hover tooltip for the `×` cancel badge on an active chunk download.
+pub fn click_x_stop_download(lang: Language, label: &str) -> String {
+    match lang {
+        Language::En => format!("Click × to stop download ({label})"),
+        Language::Ru => format!("Нажмите ×, чтобы остановить загрузку ({label})"),
+    }
+}
+
+/// Formats the hover tooltip for a saved clip marker on the global timeline.
+pub fn timeline_clip_tooltip(lang: Language, title: &str, start: &str, end: &str) -> String {
+    match lang {
+        Language::En => format!("Clip: {title} ({start} – {end}) — click to open"),
+        Language::Ru => format!("Клип: {title} ({start} – {end}) — нажмите, чтобы открыть"),
+    }
+}
+
+/// Formats the hover tooltip for an active downloading chunk on the global timeline.
+pub fn downloading_chunk_tooltip(lang: Language, label: &str, pct_suffix: &str) -> String {
+    match lang {
+        Language::En => format!("Downloading {label}{pct_suffix} — click × or right-click to stop"),
+        Language::Ru => {
+            format!("Загрузка {label}{pct_suffix} — нажмите × или ПКМ для остановки")
+        }
+    }
+}
+
+/// Formats the drag-selection range tooltip on the global timeline.
+pub fn select_range_tooltip(lang: Language, start: &str, end: &str, secs: f64) -> String {
+    match lang {
+        Language::En => format!("Select range: {start} – {end} ({secs:.1} s)"),
+        Language::Ru => format!("Выбор диапазона: {start} – {end} ({secs:.1} с)"),
+    }
+}
+
+/// Formats the context menu action for cancelling an active chunk download.
+pub fn stop_download_label(lang: Language, label: &str) -> String {
+    match lang {
+        Language::En => format!("Stop download ({label})"),
+        Language::Ru => format!("Остановить загрузку ({label})"),
+    }
+}
+
+/// Formats an error banner for permanent MP4 clip export failure.
+pub fn clip_export_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Clip export failed: {err}"),
+        Language::Ru => format!("Ошибка экспорта клипа: {err}"),
+    }
+}
+
+/// Formats an error banner for clipboard MP4 render failure.
+pub fn clipboard_export_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Clipboard clip export failed: {err}"),
+        Language::Ru => format!("Ошибка подготовки клипа для буфера: {err}"),
+    }
+}
+
+/// Formats an error banner for OS clipboard write failure.
+pub fn clipboard_copy_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Failed to copy clip to clipboard: {err}"),
+        Language::Ru => format!("Не удалось скопировать клип в буфер обмена: {err}"),
+    }
+}
+
+/// Formats an error banner when saving settings fails.
+pub fn save_settings_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Failed to save settings: {err}"),
+        Language::Ru => format!("Не удалось сохранить настройки: {err}"),
+    }
+}
+
+/// Formats an error banner when starting a chunk download fails.
+pub fn start_chunk_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Failed to start chunk download: {err}"),
+        Language::Ru => format!("Не удалось запустить загрузку фрагмента: {err}"),
+    }
+}
+
+/// Formats an error banner when opening the clips export folder fails.
+pub fn open_folder_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Failed to open export folder: {err}"),
+        Language::Ru => format!("Не удалось открыть папку экспорта: {err}"),
+    }
+}
+
+/// Formats an error banner when revealing an exported MP4 file fails.
+pub fn reveal_file_failed(lang: Language, err: &str) -> String {
+    match lang {
+        Language::En => format!("Failed to reveal file: {err}"),
+        Language::Ru => format!("Не удалось показать файл: {err}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +817,43 @@ mod tests {
         );
         assert!(download_selected(Language::En, 3).contains('3'));
         assert!(download_selected(Language::Ru, 3).contains('3'));
+
+        assert!(!en.tooltip_magnet_prefix.is_empty());
+        assert!(!ru.tooltip_magnet_prefix.is_empty());
+        assert_ne!(en.tooltip_info_hash_prefix, ru.tooltip_info_hash_prefix);
+        assert_ne!(en.embedded_track_prefix, ru.embedded_track_prefix);
+        assert_ne!(en.track_prefix, ru.track_prefix);
+        assert_ne!(en.duration_unavailable, ru.duration_unavailable);
+        assert_ne!(en.zoom_out_tooltip, ru.zoom_out_tooltip);
+        assert_ne!(en.zoom_in_tooltip, ru.zoom_in_tooltip);
+        assert_ne!(en.click_to_edit_timecode, ru.click_to_edit_timecode);
+        assert_ne!(en.step_back_frame_tooltip, ru.step_back_frame_tooltip);
+        assert_ne!(en.step_forward_frame_tooltip, ru.step_forward_frame_tooltip);
+        assert_ne!(en.no_embedded_subtitles_yet, ru.no_embedded_subtitles_yet);
+        assert_ne!(en.err_clip_end_before_start, ru.err_clip_end_before_start);
+        assert_ne!(en.err_no_segment_covers_clip, ru.err_no_segment_covers_clip);
+
+        assert_ne!(
+            opening_target(Language::En, "movie.torrent"),
+            opening_target(Language::Ru, "movie.torrent")
+        );
+        assert!(expand_segment_bounds_hint(Language::En, 45).contains("-45s / +45s"));
+        assert!(expand_segment_bounds_hint(Language::Ru, 45).contains("-45с / +45с"));
+        assert_ne!(
+            clip_export_failed(Language::En, "io"),
+            clip_export_failed(Language::Ru, "io")
+        );
+        assert_ne!(
+            clipboard_copy_failed(Language::En, "io"),
+            clipboard_copy_failed(Language::Ru, "io")
+        );
+        assert_ne!(
+            open_folder_failed(Language::En, "io"),
+            open_folder_failed(Language::Ru, "io")
+        );
+        assert_ne!(
+            reveal_file_failed(Language::En, "io"),
+            reveal_file_failed(Language::Ru, "io")
+        );
     }
 }
