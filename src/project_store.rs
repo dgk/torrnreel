@@ -85,6 +85,38 @@ impl ProjectStore {
             .unwrap_or_else(|| self.root.join("clips"))
     }
 
+    pub fn clipboard_cache_dir(&self) -> PathBuf {
+        self.root.join("clipboard_cache")
+    }
+
+    pub fn clipboard_clip_path(&self, clip_id: &str) -> PathBuf {
+        let sanitized: String = clip_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if sanitized.is_empty() {
+            "clip"
+        } else {
+            sanitized.as_str()
+        };
+        self.clipboard_cache_dir().join(format!("{stem}.mp4"))
+    }
+
+    pub fn remove_clipboard_clip(&self, clip_id: &str) {
+        let path = self.clipboard_clip_path(clip_id);
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), "failed removing clipboard clip: {err}");
+        }
+    }
+
     pub fn load_library(&self) -> Result<Vec<TorrentEntry>, StoreError> {
         let _guard = self.lock_io();
         self.load_library_unlocked()
@@ -125,6 +157,16 @@ impl ProjectStore {
         write_json_atomic(&self.library_path(), &entries)?;
 
         if delete_cache {
+            let state_path = self.torrent_state_path_unlocked(&normalized);
+            if let Ok(bytes) = fs::read(&state_path)
+                && let Ok(state) = serde_json::from_slice::<TorrentState>(&bytes)
+            {
+                for video in &state.videos {
+                    for clip in &video.clips {
+                        self.remove_clipboard_clip(&clip.id);
+                    }
+                }
+            }
             let dir = self.torrent_dir_unlocked(&normalized);
             if dir.exists() {
                 remove_dir_all_with_retry(&dir)?;
@@ -177,24 +219,12 @@ impl ProjectStore {
         let normalized = normalize_and_validate_hash(info_hash)?;
         let _guard = self.lock_io();
         let seg_dir = self.torrent_dir_unlocked(&normalized).join("segments");
-        let entries = match fs::read_dir(&seg_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err.into()),
-        };
+        cleanup_tmp_files_in_dir(&seg_dir, ".tmp.mkv")
+    }
 
-        let mut removed = 0;
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file()
-                && let Some(name) = entry.file_name().to_str()
-                && name.ends_with(".tmp.mkv")
-            {
-                fs::remove_file(entry.path())?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
+    pub fn cleanup_orphaned_tmp_clipboard_clips(&self) -> Result<usize, StoreError> {
+        let _guard = self.lock_io();
+        cleanup_tmp_files_in_dir(&self.clipboard_cache_dir(), ".tmp.mp4")
     }
 
     pub fn compute_torrent_cache_bytes(&self, info_hash: &str) -> u64 {
@@ -244,6 +274,27 @@ impl ProjectStore {
     fn library_path(&self) -> PathBuf {
         self.root.join("library.json")
     }
+}
+
+fn cleanup_tmp_files_in_dir(dir: &Path, suffix: &str) -> Result<usize, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && let Some(name) = entry.file_name().to_str()
+            && name.ends_with(suffix)
+        {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn normalize_and_validate_hash(info_hash: &str) -> Result<String, StoreError> {
@@ -450,6 +501,7 @@ mod tests {
             initial_chunk_after_ms: 45_000,
             expand_delta_ms: 20_000,
             show_subtitles_in_player: true,
+            ..AppSettings::default()
         };
         store.update_settings(&updated).unwrap();
 
@@ -603,5 +655,90 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
         }
+    }
+
+    #[test]
+    fn clipboard_cache_paths_and_tmp_cleanup_preserve_ready_clips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::with_root(tmp.path().to_path_buf()).unwrap();
+        let cache_dir = store.clipboard_cache_dir();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let ready = store.clipboard_clip_path("clip-1");
+        let orphan_tmp = cache_dir.join("clip-2.tmp.mp4");
+        std::fs::write(&ready, b"mp4").unwrap();
+        std::fs::write(&orphan_tmp, b"partial").unwrap();
+
+        let removed = store.cleanup_orphaned_tmp_clipboard_clips().unwrap();
+        assert_eq!(removed, 1);
+        assert!(ready.exists());
+        assert!(!orphan_tmp.exists());
+
+        store.remove_clipboard_clip("clip-1");
+        assert!(!ready.exists());
+    }
+
+    #[test]
+    fn remove_torrent_with_delete_cache_cleans_clipboard_cache_clips() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::with_root(dir.path().to_path_buf()).unwrap();
+
+        let state = TorrentState {
+            info_hash: "deadbeef".to_string(),
+            videos: vec![VideoFileState {
+                file_id: 0,
+                relative_path: PathBuf::from("movie.mkv"),
+                size_bytes: 2048,
+                probe: None,
+                selected_subtitle_file_id: None,
+                selected_embedded_subtitle_index: None,
+                is_fully_downloaded: false,
+                segments: vec![],
+                clips: vec![
+                    crate::model::ClipRecord {
+                        id: "clip-dead-1".to_string(),
+                        title: "One".to_string(),
+                        start_ms: 0,
+                        end_ms: 1_000,
+                        audio_stream_index: 0,
+                        exported_mp4_path: None,
+                        export_outdated: false,
+                        copied_to_clipboard: true,
+                        updated_at: Utc::now(),
+                    },
+                    crate::model::ClipRecord {
+                        id: "clip-dead-2".to_string(),
+                        title: "Two".to_string(),
+                        start_ms: 2_000,
+                        end_ms: 3_000,
+                        audio_stream_index: 0,
+                        exported_mp4_path: None,
+                        export_outdated: false,
+                        copied_to_clipboard: true,
+                        updated_at: Utc::now(),
+                    },
+                ],
+            }],
+        };
+        store.save_torrent_state(&state).unwrap();
+
+        fs::create_dir_all(store.clipboard_cache_dir()).unwrap();
+        let c1 = store.clipboard_clip_path("clip-dead-1");
+        let c2 = store.clipboard_clip_path("clip-dead-2");
+        let unrelated = store.clipboard_clip_path("clip-other-torrent");
+        fs::write(&c1, b"mp4-1").unwrap();
+        fs::write(&c2, b"mp4-2").unwrap();
+        fs::write(&unrelated, b"mp4-other").unwrap();
+
+        // Removing with delete_cache=false preserves clipboard cache files.
+        store.remove_torrent("deadbeef", false).unwrap();
+        assert!(c1.is_file());
+        assert!(c2.is_file());
+
+        // Removing with delete_cache=true cleans that torrent's clipboard cache files only.
+        store.remove_torrent("deadbeef", true).unwrap();
+        assert!(!c1.exists());
+        assert!(!c2.exists());
+        assert!(unrelated.is_file());
     }
 }

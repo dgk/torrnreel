@@ -5892,6 +5892,7 @@ dependencies = [
  "axum",
  "chardetng",
  "chrono",
+ "clipboard-win",
  "directories",
  "eframe",
  "encoding_rs",
