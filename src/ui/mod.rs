@@ -171,7 +171,7 @@ pub fn show_settings_modal(ctx: &egui::Context, app: &mut TorrNReelApp) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(560.0)
+                .max_height(660.0)
                 .show(ui, |ui| {
                     // 1. Interface & Fonts
                     components::card_frame(ui).show(ui, |ui| {

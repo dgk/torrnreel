@@ -99,7 +99,9 @@ fn styled_button(
         apply_button_widget_visuals(&mut widgets.hovered, palette.hovered, radius);
         apply_button_widget_visuals(&mut widgets.active, palette.active, radius);
 
-        let button = egui::Button::new(label).corner_radius(radius);
+        let button = egui::Button::new(label)
+            .corner_radius(radius)
+            .wrap_mode(egui::TextWrapMode::Extend);
         ui.add_enabled(enabled, button)
     })
     .inner

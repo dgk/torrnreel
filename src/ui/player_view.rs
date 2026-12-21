@@ -1015,12 +1015,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
 
     ui.add_space(6.0);
 
+    let wants_keyboard = ui.ctx().egui_wants_keyboard_input();
     let hotkey_action = ui.input(|i| {
-        compute_hotkey_action(
-            ui.ctx().egui_wants_keyboard_input(),
-            app.active_segment_id.is_some(),
-            i,
-        )
+        compute_hotkey_action(wants_keyboard, app.active_segment_id.is_some(), i)
     });
     if let Some(action) = hotkey_action {
         apply_hotkey_action(app, action);
@@ -1034,9 +1031,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
 
     egui::Panel::left("player_subtitles_panel")
         .resizable(true)
-        .default_size(300.0)
+        .default_size(290.0)
         .min_size(220.0)
-        .max_size(480.0)
+        .max_size(380.0)
         .show(ui, |ui| {
             render_subtitles_panel(ui, app, &opened.info_hash, file_id, &subtitle_files);
         });
@@ -1044,8 +1041,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut TorrNReelApp) {
     egui::Panel::right("player_clips_panel")
         .resizable(true)
         .default_size(320.0)
-        .min_size(250.0)
-        .max_size(480.0)
+        .min_size(260.0)
+        .max_size(380.0)
         .show(ui, |ui| {
             render_clips_panel(ui, app, &opened.info_hash, file_id);
         });
@@ -2305,6 +2302,8 @@ fn render_transport_controls(
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let prev_wrap = ui.style().wrap_mode;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_wrapped(|ui| {
                 if ghost_button(ui, has_loaded_segment, "◀|")
                     .on_hover_text("←")
@@ -2358,9 +2357,10 @@ fn render_transport_controls(
                 {
                     app.player_ui.preview_loop = !app.player_ui.preview_loop;
                 }
+            });
 
-                ui.separator();
-
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 if ghost_button(ui, has_loaded_segment, tr.go_in_button)
                     .on_hover_text("[")
                     .clicked()
@@ -2442,6 +2442,7 @@ fn render_transport_controls(
                     }
                 }
             });
+            ui.style_mut().wrap_mode = prev_wrap;
         });
 }
 
@@ -2615,7 +2616,7 @@ fn render_global_timeline(
     v_state: Option<&crate::model::VideoFileState>,
 ) {
     let tr = i18n::tr(app.settings.language);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong(tr.global_timeline_title);
         ui.label(
             egui::RichText::new(format!("({})", tr.global_timeline_hint))
@@ -3059,19 +3060,69 @@ fn render_local_timeline(
                 view_start + view_span / 2
             };
 
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(tr.local_timeline_title);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} – {}",
-                        ui::format_ms(seg_start),
-                        ui::format_ms(seg_end)
-                    ))
-                    .small()
-                    .color(theme::TEXT_MUTED),
-                );
-                ui.separator();
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.strong(tr.local_timeline_title);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} – {}",
+                            ui::format_ms(seg_start),
+                            ui::format_ms(seg_end)
+                        ))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
+                },
+                |ui| {
+                    if !is_fully_downloaded {
+                        let segments = v_state.map(|v| v.segments.as_slice()).unwrap_or(&[]);
+                        let active_chunks = app.active_chunk_ranges_for_active_video();
+                        let next_right = chunk_cache::compute_next_expand_right(
+                            segments,
+                            &active_chunks,
+                            seg_start,
+                            seg_end,
+                            duration_ms,
+                            app.settings.expand_delta_ms,
+                        );
+                        let next_left = chunk_cache::compute_next_expand_left(
+                            segments,
+                            &active_chunks,
+                            seg_start,
+                            seg_end,
+                            app.settings.expand_delta_ms,
+                        );
 
+                        let lang = app.settings.language;
+                        let fwd_label = i18n::expand_forward_button(lang, expand_secs);
+                        if ghost_button(ui, next_right.is_some(), &fwd_label)
+                            .on_hover_text(tr.expand_forward_tooltip)
+                            .clicked()
+                            && let Some((start_ms, end_ms)) = next_right
+                        {
+                            let label = i18n::expand_task_label(lang, expand_secs as i64);
+                            app.spawn_chunk_download_for_active_video(
+                                start_ms, end_ms, true, None, label,
+                            );
+                        }
+
+                        let bwd_label = i18n::expand_backward_button(lang, expand_secs);
+                        if ghost_button(ui, next_left.is_some(), &bwd_label)
+                            .on_hover_text(tr.expand_backward_tooltip)
+                            .clicked()
+                            && let Some((start_ms, end_ms)) = next_left
+                        {
+                            let label = i18n::expand_task_label(lang, -(expand_secs as i64));
+                            app.spawn_chunk_download_for_active_video(
+                                start_ms, end_ms, true, None, label,
+                            );
+                        }
+                    }
+                },
+            );
+
+            ui.horizontal_wrapped(|ui| {
                 if ghost_button(ui, can_zoom_out, "−")
                     .on_hover_text(tr.zoom_out_tooltip)
                     .clicked()
@@ -3123,53 +3174,6 @@ fn render_local_timeline(
                     }
                     app.player_ui.local_view_start_ms = target_s;
                     app.player_ui.local_view_end_ms = target_e;
-                }
-
-                if !is_fully_downloaded {
-                    let segments = v_state.map(|v| v.segments.as_slice()).unwrap_or(&[]);
-                    let active_chunks = app.active_chunk_ranges_for_active_video();
-                    let next_right = chunk_cache::compute_next_expand_right(
-                        segments,
-                        &active_chunks,
-                        seg_start,
-                        seg_end,
-                        duration_ms,
-                        app.settings.expand_delta_ms,
-                    );
-                    let next_left = chunk_cache::compute_next_expand_left(
-                        segments,
-                        &active_chunks,
-                        seg_start,
-                        seg_end,
-                        app.settings.expand_delta_ms,
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lang = app.settings.language;
-                        let fwd_label = i18n::expand_forward_button(lang, expand_secs);
-                        if ghost_button(ui, next_right.is_some(), &fwd_label)
-                            .on_hover_text(tr.expand_forward_tooltip)
-                            .clicked()
-                            && let Some((start_ms, end_ms)) = next_right
-                        {
-                            let label = i18n::expand_task_label(lang, expand_secs as i64);
-                            app.spawn_chunk_download_for_active_video(
-                                start_ms, end_ms, true, None, label,
-                            );
-                        }
-
-                        let bwd_label = i18n::expand_backward_button(lang, expand_secs);
-                        if ghost_button(ui, next_left.is_some(), &bwd_label)
-                            .on_hover_text(tr.expand_backward_tooltip)
-                            .clicked()
-                            && let Some((start_ms, end_ms)) = next_left
-                        {
-                            let label = i18n::expand_task_label(lang, -(expand_secs as i64));
-                            app.spawn_chunk_download_for_active_video(
-                                start_ms, end_ms, true, None, label,
-                            );
-                        }
-                    });
                 }
             });
 
@@ -3553,7 +3557,7 @@ fn render_precision_trim_strip(
         / 1000.0;
     let clip_badge_text = i18n::clip_duration_badge(app.settings.language, clip_secs);
 
-    if ui.available_width() < 640.0 {
+    if ui.available_width() < 680.0 {
         ui.horizontal_wrapped(|ui| {
             render_precision_marker_control(ui, app, MarkerTarget::Start, seg_start, seg_end);
             ui.add_space(6.0);
@@ -3562,14 +3566,11 @@ fn render_precision_trim_strip(
             render_precision_marker_control(ui, app, MarkerTarget::End, seg_start, seg_end);
         });
     } else {
-        ui.columns(3, |cols| {
-            cols[0].horizontal(|ui| {
-                render_precision_marker_control(ui, app, MarkerTarget::Start, seg_start, seg_end);
-            });
-            cols[1].vertical_centered(|ui| {
-                badge(ui, &clip_badge_text, BadgeTone::Amber);
-            });
-            cols[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal(|ui| {
+            render_precision_marker_control(ui, app, MarkerTarget::Start, seg_start, seg_end);
+            ui.add_space(6.0);
+            badge(ui, &clip_badge_text, BadgeTone::Amber);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // right_to_left renders in reverse visual order if added sequentially;
                 // wrap inside left_to_right so `Out: [time] ◀ ▶` keeps natural order.
                 ui.horizontal(|ui| {
@@ -3748,7 +3749,7 @@ fn render_clips_panel(
                 ui.style_mut().wrap_mode = prev_wrap;
                 ui.add(
                     egui::TextEdit::singleline(&mut app.player_ui.clip_title)
-                        .desired_width(ui.available_width().max(40.0))
+                        .desired_width(ui.available_width().clamp(40.0, 210.0))
                         .hint_text(tr.clip_title_hint),
                 );
             });
@@ -3775,13 +3776,16 @@ fn render_clips_panel(
         }
 
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ghost_button(ui, has_valid_range && !active_busy, tr.save_markers).clicked() {
                 app.save_active_clip();
             }
             if primary_button(ui, has_valid_range && !active_busy, tr.export_mp4).clicked() {
                 app.export_active_clip();
             }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
             if ghost_button(ui, has_valid_range && !active_busy, tr.copy_mp4).clicked() {
                 app.copy_active_clip_to_clipboard();
             }
@@ -3902,9 +3906,8 @@ fn render_clips_panel(
                     }
 
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let card_busy = export_job.is_some();
-
+                    let card_busy = export_job.is_some();
+                    ui.horizontal(|ui| {
                         if ghost_button(ui, true, tr.jump).clicked() {
                             action_jump = Some(clip.clone());
                         }
@@ -3917,7 +3920,9 @@ fn render_clips_panel(
                         if ghost_button(ui, !card_busy, tr.copy_mp4).clicked() {
                             action_copy = Some(clip.id.clone());
                         }
-
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
                         if let Some(mp4_path) = clip.exported_mp4_path.as_ref().filter(|p| p.is_file())
                             && ghost_button(ui, true, tr.reveal_file).clicked()
                         {
