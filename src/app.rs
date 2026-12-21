@@ -2599,7 +2599,6 @@ impl TorrNReelApp {
                 self.pending_single_open_task = None;
                 self.pending_open_target_ms = None;
                 self.pending_cue_action = None;
-                self.pending_cue_action = None;
                 self.clipboard_toast = None;
 
                 if next_screen == Screen::Player

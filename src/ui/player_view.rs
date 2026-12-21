@@ -1972,7 +1972,6 @@ fn render_subtitles_panel(
             }
 
             for &cue_idx in &filtered_indices[win.first_vis_pos..win.last_vis_pos] {
-                ui.spacing_mut().item_spacing.y = prev_spacing_y;
                 let cue = &app.active_subtitles[cue_idx];
                 let covered = is_fully_downloaded
                     || chunk_cache::find_covering_segment(&segments, cue.start_ms).is_some();
@@ -1998,6 +1997,7 @@ fn render_subtitles_panel(
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = prev_spacing_y;
                         ui.horizontal(|ui| {
                             if is_external_source
                                 && !is_fully_downloaded
@@ -2096,7 +2096,6 @@ fn render_subtitles_panel(
                     app.player_ui.last_followed_cue_idx = Some(cue_idx);
                 }
 
-                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.allocate_space(egui::vec2(avail_w.max(1.0), 4.0));
                 if let Some(slot) = app.player_ui.subtitle_row_heights.get_mut(cue_idx) {
                     *slot = card_resp.rect.height() + 4.0;
@@ -4628,6 +4627,42 @@ mod tests {
             Some(100.0),
             145.0,
         ));
+
+        // Verify outer item_spacing.y=0.0 matches recorded row height (card.height() + 4.0) with no extra spacing drift
+        let ctx = super::egui::Context::default();
+        let raw = super::egui::RawInput {
+            screen_rect: Some(super::egui::Rect::from_min_size(
+                super::egui::Pos2::ZERO,
+                super::egui::vec2(320.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let start_y = ui.cursor().min.y;
+            let mut recorded_sum = 0.0_f32;
+            for idx in 0..3 {
+                let card_resp = super::egui::Frame::NONE
+                    .inner_margin(super::egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = prev_spacing_y;
+                        ui.label(format!("Cue {idx}"));
+                        ui.label("Second line");
+                    })
+                    .response;
+                ui.allocate_space(super::egui::vec2(ui.available_width(), 4.0));
+                recorded_sum += card_resp.rect.height() + 4.0;
+            }
+            let total_advance = ui.cursor().min.y - start_y;
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
+            assert!(
+                (total_advance - recorded_sum).abs() < 0.01,
+                "row height accounting drifted: total_advance={total_advance}, recorded_sum={recorded_sum}"
+            );
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
