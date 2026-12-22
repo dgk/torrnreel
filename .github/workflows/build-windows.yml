@@ -141,7 +141,7 @@ jobs:
       - name: Download Windows EXE artifact
         uses: actions/download-artifact@v4
         with:
-          name: torrnreel-${VERSION}-windows-x86_64
+          name: torrnreel-${{ env.VERSION }}-windows-x86_64
           path: dist
 
       - name: Create tag and publish GitHub Release
