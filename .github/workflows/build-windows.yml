@@ -85,6 +85,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       VCPKG_ROOT: C:\vcpkg
       VCPKGRS_DYNAMIC: 0
+      VCPKGRS_TRIPLET: x64-windows-static-md
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
